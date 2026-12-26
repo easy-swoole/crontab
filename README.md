@@ -4,10 +4,10 @@
 
 ## 环境与安装
 
-需要 PHP 8.1 或以上版本，以及支持进程、共享内存表和协程 socket 的 Swoole 扩展。
+2.x 需要 PHP 8.2 及以上的 8.x 版本和 Swoole 6.2.0 或以上版本，使用 `easyswoole/process:^1.0.3` 管理进程生命周期。
 
 ```bash
-composer require easyswoole/crontab
+composer require 'easyswoole/crontab:2.x-dev'
 ```
 
 ## 快速开始
@@ -109,6 +109,14 @@ $http->start();
 
 组件创建一个 Scheduler 调度进程、一个普通任务共享的 Worker，并为每个实现 `PrivilegeJobInterface` 的任务额外创建独立 Worker。
 
+这些进程通过 `EasySwoole\Process\ProcessRegistry` 挂载到 Server，由 Process 组件登记运行信息并自动上报心跳。挂载后可通过 `getProcessRegistry()` 获取该实例，查询各进程的 PID、代次和心跳。挂载前或没有注册任务时返回 `null`。
+
+```php
+$processes = $crontab->getProcessRegistry()?->getProcessInfoList() ?? [];
+```
+
+直接继承 `Scheduler` 或 `Worker` 的项目，需要改用 `EasySwoole\Process\ProcessConfig` 或 `EasySwoole\Process\Socket\UnixProcessConfig` 构造进程。Unix Socket 路径在 `new UnixProcessConfig($socketFile)` 时传入，原生进程句柄通过 `getSwooleProcess()` 获取。重写 `onShutDown()` 时须声明 `void` 返回类型，并调用父类方法完成资源清理。
+
 特权接口继承自 `JobInterface`，无需实现额外方法。在前面的示例基础上，可以定义：
 
 ```php
@@ -156,7 +164,7 @@ socket 路径格式：
 use EasySwoole\Crontab\Worker;
 
 $config->setOnWorkerStart(static function (Worker $worker): void {
-    $workerName = (string) $worker->getArg()['crontabWorkerName'];
+    $workerName = (string) $worker->getConfig()->getArg()['crontabWorkerName'];
 
     if ($workerName === 'normal') {
         // 初始化普通任务共享的进程资源。
@@ -267,7 +275,7 @@ foreach ($crontab->schedulerTable() as $name => $status) {
 
 `taskLastRunTime` 为原 `taskCurrentRunTime` 的更名，请使用新字段。
 
-后续执行成功不会清空 `lastError` 和 `lastErrorTime`，它们表示最近一次历史错误，不能用于判断最近一次执行是否成功。共享表不是持久化存储；服务或 Scheduler 重新启动时，执行次数、错误信息和运行中的规则调整会重新初始化。
+后续执行成功不会清空 `lastError` 和 `lastErrorTime`，它们表示最近一次历史错误，不能用于判断最近一次执行是否成功。共享表在同一次主服务运行期间保留执行次数、错误信息、运行规则和暂停状态，Scheduler 重启会继续使用这些记录。主服务重新启动时，共享表重新创建，任务状态按代码注册值初始化。
 
 ## 测试
 

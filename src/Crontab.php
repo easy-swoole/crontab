@@ -5,7 +5,6 @@ namespace EasySwoole\Crontab;
 
 
 use Cron\CronExpression;
-use EasySwoole\Component\Process\Socket\UnixProcessConfig;
 use EasySwoole\Crontab\Exception\Exception;
 use EasySwoole\Crontab\Protocol\Command;
 use EasySwoole\Crontab\Protocol\Pack;
@@ -13,7 +12,9 @@ use EasySwoole\Crontab\Protocol\Response;
 use EasySwoole\Crontab\Protocol\UnixClient;
 use Swoole\Server;
 use Swoole\Table;
-use EasySwoole\Component\Process\Config as ProcessConfig;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
+use EasySwoole\Process\Socket\UnixProcessConfig;
 
 class Crontab
 {
@@ -22,7 +23,7 @@ class Crontab
     private Table $schedulerTable;
     private array $jobs = [];
     private Config $config;
-    private bool $hasAttach = false;
+    private ?ProcessRegistry $processRegistry = null;
 
     public function __construct(?Config $config = null)
     {
@@ -77,19 +78,14 @@ class Crontab
 
     public function attachToServer(Server $server): void
     {
-        if (empty($this->jobs)) {
+        if (empty($this->jobs) || $this->processRegistry !== null) {
             return;
         }
 
-        if($this->hasAttach){
-            return;
-        }
-
-        $this->hasAttach = true;
+        $registry = new ProcessRegistry();
 
         //创建调度进程
         $c = new ProcessConfig();
-        $c->setEnableCoroutine(true);
         $c->setProcessName("{$this->config->getServerName()}.CrontabScheduler");
         $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
         $sockFileMap = [];
@@ -104,11 +100,10 @@ class Crontab
             'schedulerTable' => $this->schedulerTable,
             'sockFileMap' => $sockFileMap
         ]);
-        $server->addProcess((new Scheduler($c))->getProcess());
+        $registry->addProcess(new Scheduler($c));
 
         //创建常规任务worker
-        $c = new UnixProcessConfig();
-        $c->setEnableCoroutine(true);
+        $c = new UnixProcessConfig($this->indexToSockFile());
         $c->setProcessName("{$this->config->getServerName()}.CrontabWorker");
         $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
         $c->setArg([
@@ -118,14 +113,12 @@ class Crontab
             'onWorkerStart'=>$this->config->getOnWorkerStart(),
             'crontabWorkerName'=>"normal"
         ]);
-        $c->setSocketFile($this->indexToSockFile());
-        $server->addProcess((new Worker($c))->getProcess());
+        $registry->addProcess(new Worker($c));
 
         //创建特权进程
         foreach ($this->jobs as $name => $job){
             if($job instanceof PrivilegeJobInterface){
-                $c = new UnixProcessConfig();
-                $c->setEnableCoroutine(true);
+                $c = new UnixProcessConfig($this->indexToSockFile($name));
                 $c->setProcessName("{$this->config->getServerName()}.CrontabWorker.{$name}");
                 $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
                 $c->setArg([
@@ -135,10 +128,17 @@ class Crontab
                     'onWorkerStart'=>$this->config->getOnWorkerStart(),
                     'crontabWorkerName'=>$name
                 ]);
-                $c->setSocketFile($this->indexToSockFile($name));
-                $server->addProcess((new Worker($c))->getProcess());
+                $registry->addProcess(new Worker($c));
             }
         }
+
+        $this->processRegistry = $registry;
+        $registry->attachToServer($server);
+    }
+
+    public function getProcessRegistry(): ?ProcessRegistry
+    {
+        return $this->processRegistry;
     }
 
     public function rightNow(string $jobName): ?Response

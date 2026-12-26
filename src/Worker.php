@@ -4,7 +4,7 @@
 namespace EasySwoole\Crontab;
 
 
-use EasySwoole\Component\Process\Socket\AbstractUnixProcess;
+use EasySwoole\Process\Socket\AbstractUnixProcess;
 use EasySwoole\Crontab\Protocol\Pack;
 use EasySwoole\Crontab\Protocol\Command;
 use EasySwoole\Crontab\Protocol\Response;

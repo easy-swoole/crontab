@@ -6,6 +6,8 @@ use EasySwoole\Crontab\Config;
 use EasySwoole\Crontab\Crontab;
 use EasySwoole\Crontab\Protocol\Response;
 use EasySwoole\Crontab\Tests\Jobs\ProcessIdJob;
+use EasySwoole\Crontab\Tests\Jobs\PrivilegedProcessIdJob;
+use EasySwoole\Crontab\Worker;
 use Swoole\Http\Request;
 use Swoole\Http\Response as HttpResponse;
 use Swoole\Http\Server;
@@ -23,9 +25,14 @@ $port = (int) $argv[2];
 $config = new Config();
 $config->setServerName('Integration');
 $config->setTempDir($runtimeDir);
+$config->setOnWorkerStart(static function (Worker $worker) use ($runtimeDir): void {
+    $name = $worker->getConfig()->getArg()['crontabWorkerName'];
+    file_put_contents($runtimeDir . '/worker-' . $name . '.pid', (string) getmypid());
+});
 
 $crontab = new Crontab($config);
 $crontab->register(new ProcessIdJob());
+$crontab->register(new PrivilegedProcessIdJob());
 
 $server = new Server('127.0.0.1', $port);
 $server->set([
@@ -51,8 +58,19 @@ $server->on('shutdown', static function () use ($runtimeDir): void {
 });
 
 $server->on('request', static function (Request $request, HttpResponse $response) use ($crontab, $server): void {
-    if ($request->server['request_uri'] === '/run') {
-        $jobResponse = $crontab->rightNow('ProcessIdJob');
+    $path = $request->server['request_uri'];
+    if ($path === '/status') {
+        $response->header('Content-Type', 'application/json');
+        $response->end(json_encode([
+            'processes' => $crontab->getProcessRegistry()->getProcessInfoList(),
+            'tasks' => iterator_to_array($crontab->schedulerTable()),
+        ], JSON_THROW_ON_ERROR));
+        return;
+    }
+
+    if ($path === '/run' || $path === '/run-privileged') {
+        $jobName = $path === '/run' ? 'ProcessIdJob' : 'PrivilegedProcessIdJob';
+        $jobResponse = $crontab->rightNow($jobName);
         $processIds = [$server->master_pid, $server->manager_pid];
         for ($workerId = 0; $workerId < 5; ++$workerId) {
             $workerPid = $server->getWorkerPid($workerId);

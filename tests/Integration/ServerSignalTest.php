@@ -91,25 +91,52 @@ final class ServerSignalTest extends TestCase
         $managerPid = (int) file_get_contents($managerPidFile);
         self::assertGreaterThan(0, $managerPid);
 
-        $workerSocket = $this->runtimeDir . '/Integration.CrontabWorker.normal.sock';
-        $this->waitUntil(
-            static fn (): bool => file_exists($workerSocket),
-            10.0,
-            'Crontab worker did not create its Unix socket.'
-        );
+        foreach (['normal', 'PrivilegedProcessIdJob'] as $workerName) {
+            $workerSocket = $this->runtimeDir . '/Integration.CrontabWorker.' . $workerName . '.sock';
+            $this->waitUntil(
+                static fn (): bool => file_exists($workerSocket),
+                10.0,
+                'Crontab worker did not create its Unix socket.'
+            );
+        }
 
         $payload = $this->request($port, '/run');
         self::assertSame(Response::STATUS_OK, $payload['status']);
         self::assertIsInt($payload['result']);
         self::assertGreaterThan(0, $payload['result']);
 
-        $processIds = array_values(array_unique([...$payload['processIds'], $managerPid, $serverPid]));
+        $normalWorkerPid = $payload['result'];
+        $privilegedPayload = $this->request($port, '/run-privileged');
+        self::assertSame(Response::STATUS_OK, $privilegedPayload['status']);
+        self::assertIsInt($privilegedPayload['result']);
+        self::assertGreaterThan(0, $privilegedPayload['result']);
+        self::assertNotSame($normalWorkerPid, $privilegedPayload['result']);
+        self::assertSame($normalWorkerPid, (int) file_get_contents($this->runtimeDir . '/worker-normal.pid'));
+        self::assertSame(
+            $privilegedPayload['result'],
+            (int) file_get_contents($this->runtimeDir . '/worker-PrivilegedProcessIdJob.pid')
+        );
+
+        $processes = $this->request($port, '/status')['processes'];
+        self::assertCount(3, $processes);
+        self::assertEqualsCanonicalizing([
+            'Integration.CrontabScheduler',
+            'Integration.CrontabWorker',
+            'Integration.CrontabWorker.PrivilegedProcessIdJob',
+        ], array_column($processes, 'processName'));
+        $processIds = array_values(array_unique([
+            ...$payload['processIds'],
+            ...$privilegedPayload['processIds'],
+            ...array_column($processes, 'pid'),
+            $managerPid,
+            $serverPid,
+        ]));
         self::assertIsArray($processIds);
         self::assertContains($masterPid, $processIds);
         self::assertGreaterThanOrEqual(
-            4,
+            5,
             count($processIds),
-            'Expected the Swoole server and both Crontab custom processes: '
+            'Expected the Swoole server and all three Crontab custom processes: '
                 . json_encode($processIds, JSON_THROW_ON_ERROR)
         );
 
@@ -153,9 +180,7 @@ final class ServerSignalTest extends TestCase
         return $port;
     }
 
-    /**
-     * @return array{status: int|null, result: mixed, processIds: list<int>}
-     */
+    /** @return array<string, mixed> */
     private function request(int $port, string $path): array
     {
         $socket = stream_socket_client("tcp://127.0.0.1:{$port}", $errorCode, $errorMessage, 3);

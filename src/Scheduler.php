@@ -5,10 +5,10 @@ namespace EasySwoole\Crontab;
 
 
 use Cron\CronExpression;
-use EasySwoole\Component\Process\AbstractProcess;
-use EasySwoole\Component\Timer;
+use EasySwoole\Process\AbstractProcess;
 use EasySwoole\Crontab\Protocol\Command;
 use Swoole\Table;
+use Swoole\Timer;
 
 class Scheduler extends AbstractProcess
 {
@@ -56,9 +56,12 @@ class Scheduler extends AbstractProcess
         }
         $this->cronProcess();
         //60无法被7整除。
-        Timer::getInstance()->loop(7 * 1000, function () {
+        $timerId = Timer::tick(7 * 1000, function () {
             $this->cronProcess();
         });
+        if ($timerId === false) {
+            throw new \RuntimeException('Failed to create the crontab scan timer.');
+        }
     }
 
     private function cronProcess(): void
@@ -71,7 +74,7 @@ class Scheduler extends AbstractProcess
                 // 删除已添加的定时器
                 if(isset($this->timerIds[$jobName])){
                     $timerId = $this->timerIds[$jobName];
-                    Timer::getInstance()->clear($timerId);
+                    Timer::clear($timerId);
                     unset($this->timerIds[$jobName]);
                 }
                 continue;
@@ -81,7 +84,7 @@ class Scheduler extends AbstractProcess
                 // 删除已添加的定时器
                 if(isset($this->timerIds[$jobName])){
                     $timerId = $this->timerIds[$jobName];
-                    Timer::getInstance()->clear($timerId);
+                    Timer::clear($timerId);
                     unset($this->timerIds[$jobName]);
                 }
                 $this->schedulerTable->set($jobName, ['needRestJobTimer' => 0]);
@@ -104,7 +107,7 @@ class Scheduler extends AbstractProcess
                 continue;
             }
 
-            $timerId = Timer::getInstance()->after($distanceTime * 1000, function () use ($jobName) {
+            $timerId = Timer::after($distanceTime * 1000, function () use ($jobName) {
                 $taskInfo = $this->schedulerTable->get($jobName);
                 unset($this->timerIds[$jobName]);
                 /** 任务拦截检测 */
@@ -131,9 +134,9 @@ class Scheduler extends AbstractProcess
         }
     }
 
-    protected function onShutDown()
+    protected function onShutDown(): void
     {
         parent::onShutDown();
-        \Swoole\Timer::clearAll();
+        Timer::clearAll();
     }
 }

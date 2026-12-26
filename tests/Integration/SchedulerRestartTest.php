@@ -8,6 +8,8 @@ use Cron\CronExpression;
 use EasySwoole\Crontab\Crontab;
 use EasySwoole\Crontab\JobInterface;
 use EasySwoole\Crontab\Scheduler;
+use EasySwoole\Process\PipeType;
+use EasySwoole\Process\ProcessConfig;
 use PHPUnit\Framework\TestCase;
 use Swoole\Process;
 
@@ -56,15 +58,19 @@ final class SchedulerRestartTest extends TestCase
 
     private function withScheduler(array $args, callable $check): void
     {
-        $scheduler = new class('Test.CrontabScheduler', $args) extends Scheduler {
+        $config = (new ProcessConfig())
+            ->setProcessName('Test.CrontabScheduler')
+            ->setArg($args)
+            ->setPipeType(PipeType::DGRAM);
+        $scheduler = new class($config) extends Scheduler {
             protected function run(mixed $arg): void
             {
                 parent::run($arg);
-                $this->getProcess()->write('ready');
+                $this->getSwooleProcess()->write('ready');
             }
         };
 
-        $process = $scheduler->getProcess();
+        $process = $scheduler->getSwooleProcess();
         $pid = $process->start();
         self::assertIsInt($pid);
 
