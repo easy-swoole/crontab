@@ -7,7 +7,7 @@
 2.x 需要 PHP 8.2 及以上的 8.x 版本和 Swoole 6.2.0 或以上版本，使用 `easyswoole/process:^1.0.3` 管理进程生命周期。
 
 ```bash
-composer require 'easyswoole/crontab:2.x-dev'
+composer require 'easyswoole/crontab:^2.0'
 ```
 
 ## 快速开始
