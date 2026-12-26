@@ -8,7 +8,13 @@ use EasySwoole\Crontab\Crontab;
 use EasySwoole\Crontab\Exception\Exception;
 use EasySwoole\Crontab\JobInterface;
 use EasySwoole\Crontab\PrivilegeJobInterface;
+use EasySwoole\Crontab\Scheduler;
+use EasySwoole\Crontab\Worker;
 use EasySwoole\Crontab\Tests\Jobs\JobPerMin;
+use EasySwoole\Crontab\Tests\Jobs\PrivilegedProcessIdJob;
+use EasySwoole\Process\AbstractProcess;
+use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Process\ProcessRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -144,6 +150,124 @@ final class CrontabTest extends TestCase
         $this->expectExceptionMessage('crontab job missing not exist');
 
         $crontab->rightNow('missing');
+    }
+
+    public function testProcessesAreRegisteredInCallerRegistry(): void
+    {
+        $registry = new ProcessRegistry();
+        $crontab = new Crontab();
+        $crontab->register(new JobPerMin());
+        $crontab->register(new PrivilegedProcessIdJob());
+
+        $crontab->attachRegistry($registry);
+
+        $processes = array_values($registry->getProcessList());
+        self::assertCount(3, $processes);
+        self::assertInstanceOf(Scheduler::class, $processes[0]);
+        self::assertInstanceOf(Worker::class, $processes[1]);
+        self::assertInstanceOf(Worker::class, $processes[2]);
+        self::assertFalse($crontab->schedulerTable()->get('JobPerMin'));
+
+        $config = (new ProcessConfig())
+            ->setProcessName('Bridge')
+            ->setProcessGroup('Application');
+        $bridge = new class($config) extends AbstractProcess {
+            protected function run(mixed $arg): void
+            {
+            }
+        };
+        $registry->addProcess($bridge);
+        $processes = $registry->getProcessList();
+        self::assertCount(4, $processes);
+        self::assertSame($bridge, $registry->getProcess($config->getProcessId()));
+    }
+
+    public static function repeatedRegistryTargets(): iterable
+    {
+        yield 'same registry' => [true];
+        yield 'different registry' => [false];
+    }
+
+    #[DataProvider('repeatedRegistryTargets')]
+    public function testRepeatedRegistryAttachmentIsRejected(bool $sameRegistry): void
+    {
+        $registry = new ProcessRegistry();
+        $crontab = new Crontab();
+        $crontab->register(new JobPerMin());
+        $crontab->attachRegistry($registry);
+        $target = $sameRegistry ? $registry : new ProcessRegistry();
+        $processes = $target->getProcessList();
+
+        $this->expectException(Exception::class);
+        $this->expectExceptionMessage('crontab instance has already been attached to a registry');
+
+        try {
+            $crontab->attachRegistry($target);
+        } finally {
+            self::assertSame($processes, $target->getProcessList());
+        }
+    }
+
+    public function testFailedRegistryAttachmentCanBeRetried(): void
+    {
+        $registry = new ProcessRegistry();
+        $registry->closeRegistration();
+        $crontab = new Crontab();
+        $crontab->register(new JobPerMin());
+
+        try {
+            $crontab->attachRegistry($registry);
+            self::fail('Attaching to a closed registry must fail.');
+        } catch (\LogicException $exception) {
+            self::assertSame('Process registration is closed.', $exception->getMessage());
+        }
+
+        $replacement = new ProcessRegistry();
+        $crontab->attachRegistry($replacement);
+        self::assertCount(2, $replacement->getProcessList());
+    }
+
+    public function testPartialRegistryFailureDoesNotMarkAttachmentComplete(): void
+    {
+        $registry = new class extends ProcessRegistry {
+            private int $attempts = 0;
+
+            public function addProcess(AbstractProcess $process): self
+            {
+                if (++$this->attempts === 3) {
+                    throw new \RuntimeException('registration failed');
+                }
+                return parent::addProcess($process);
+            }
+        };
+        $crontab = new Crontab();
+        $crontab->register(new JobPerMin());
+        $crontab->register(new PrivilegedProcessIdJob());
+
+        try {
+            $crontab->attachRegistry($registry);
+            self::fail('The third registration must fail.');
+        } catch (\RuntimeException $exception) {
+            self::assertSame('registration failed', $exception->getMessage());
+        }
+        self::assertCount(2, $registry->getProcessList());
+
+        $replacement = new ProcessRegistry();
+        $crontab->attachRegistry($replacement);
+        self::assertCount(3, $replacement->getProcessList());
+    }
+
+    public function testEmptyCrontabDoesNotRegisterProcesses(): void
+    {
+        $registry = new ProcessRegistry();
+        $crontab = new Crontab();
+
+        $crontab->attachRegistry($registry);
+        self::assertSame([], $registry->getProcessList());
+
+        $crontab->register(new JobPerMin());
+        $crontab->attachRegistry($registry);
+        self::assertCount(2, $registry->getProcessList());
     }
 
     private function createJob(string $name, string $rule): JobInterface

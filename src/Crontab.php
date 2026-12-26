@@ -10,7 +10,6 @@ use EasySwoole\Crontab\Protocol\Command;
 use EasySwoole\Crontab\Protocol\Pack;
 use EasySwoole\Crontab\Protocol\Response;
 use EasySwoole\Crontab\Protocol\UnixClient;
-use Swoole\Server;
 use Swoole\Table;
 use EasySwoole\Process\ProcessConfig;
 use EasySwoole\Process\ProcessRegistry;
@@ -23,7 +22,7 @@ class Crontab
     private Table $schedulerTable;
     private array $jobs = [];
     private Config $config;
-    private ?ProcessRegistry $processRegistry = null;
+    private bool $hasAttach = false;
 
     public function __construct(?Config $config = null)
     {
@@ -76,13 +75,14 @@ class Crontab
         }
     }
 
-    public function attachToServer(Server $server): void
+    public function attachRegistry(ProcessRegistry $registry): void
     {
-        if (empty($this->jobs) || $this->processRegistry !== null) {
+        if ($this->hasAttach) {
+            throw new Exception('crontab instance has already been attached to a registry');
+        }
+        if (empty($this->jobs)) {
             return;
         }
-
-        $registry = new ProcessRegistry();
 
         //创建调度进程
         $c = new ProcessConfig();
@@ -131,14 +131,7 @@ class Crontab
                 $registry->addProcess(new Worker($c));
             }
         }
-
-        $this->processRegistry = $registry;
-        $registry->attachToServer($server);
-    }
-
-    public function getProcessRegistry(): ?ProcessRegistry
-    {
-        return $this->processRegistry;
+        $this->hasAttach = true;
     }
 
     public function rightNow(string $jobName): ?Response

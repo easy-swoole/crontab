@@ -8,6 +8,7 @@ use EasySwoole\Crontab\Protocol\Response;
 use EasySwoole\Crontab\Tests\Jobs\ProcessIdJob;
 use EasySwoole\Crontab\Tests\Jobs\PrivilegedProcessIdJob;
 use EasySwoole\Crontab\Worker;
+use EasySwoole\Process\ProcessRegistry;
 use Swoole\Http\Request;
 use Swoole\Http\Response as HttpResponse;
 use Swoole\Http\Server;
@@ -34,6 +35,9 @@ $crontab = new Crontab($config);
 $crontab->register(new ProcessIdJob());
 $crontab->register(new PrivilegedProcessIdJob());
 
+$registry = new ProcessRegistry();
+$crontab->attachRegistry($registry);
+
 $server = new Server('127.0.0.1', $port);
 $server->set([
     'worker_num' => 1,
@@ -57,12 +61,12 @@ $server->on('shutdown', static function () use ($runtimeDir): void {
     file_put_contents($runtimeDir . '/shutdown', 'ok');
 });
 
-$server->on('request', static function (Request $request, HttpResponse $response) use ($crontab, $server): void {
+$server->on('request', static function (Request $request, HttpResponse $response) use ($crontab, $registry, $server): void {
     $path = $request->server['request_uri'];
     if ($path === '/status') {
         $response->header('Content-Type', 'application/json');
         $response->end(json_encode([
-            'processes' => $crontab->getProcessRegistry()->getProcessInfoList(),
+            'processes' => $registry->getProcessInfoList(),
             'tasks' => iterator_to_array($crontab->schedulerTable()),
         ], JSON_THROW_ON_ERROR));
         return;
@@ -94,5 +98,5 @@ $server->on('request', static function (Request $request, HttpResponse $response
     $response->end((string) Response::STATUS_UNKNOWN_COMMAND);
 });
 
-$crontab->attachToServer($server);
+$registry->attachToServer($server);
 $server->start();

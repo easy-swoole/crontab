@@ -22,6 +22,7 @@ require_once __DIR__ . '/vendor/autoload.php';
 use EasySwoole\Crontab\Config;
 use EasySwoole\Crontab\Crontab;
 use EasySwoole\Crontab\JobInterface;
+use EasySwoole\Process\ProcessRegistry;
 
 class HeartbeatJob implements JobInterface
 {
@@ -54,8 +55,11 @@ $config->setTempDir(sys_get_temp_dir());
 $crontab = new Crontab($config);
 $crontab->register(new HeartbeatJob());
 
+$registry = new ProcessRegistry();
+$crontab->attachRegistry($registry);
+
 $http = new Swoole\Http\Server('127.0.0.1', 9501);
-$crontab->attachToServer($http);
+$registry->attachToServer($http);
 $http->on('request', function ($request, $response) use ($crontab): void {
     $task = $crontab->schedulerTable()->get('Heartbeat');
     $response->header('Content-Type', 'application/json; charset=utf-8');
@@ -64,7 +68,7 @@ $http->on('request', function ($request, $response) use ($crontab): void {
 $http->start();
 ```
 
-在服务启动前完成配置、任务注册和 `attachToServer()` 调用。注册不会直接启动任务；没有注册任务时，挂载方法不会创建调度进程和 Worker。任务在自定义进程中执行。
+在进程启动前完成配置、任务注册和 `attachRegistry($registry)` 调用。该方法将调度进程和 Worker 登记到调用者提供的注册器。每个 Crontab 实例成功登记后，重复调用会抛出异常。全部进程登记成功后才标记完成，没有注册任务时直接返回。调用者可以继续向同一个注册器添加其他组件的进程，再通过 `$registry->attachToServer($server)` 或 `ProcessSupervisor` 统一托管。
 
 ## 定义与注册任务
 
@@ -109,13 +113,11 @@ $http->start();
 
 组件创建一个 Scheduler 调度进程、一个普通任务共享的 Worker，并为每个实现 `PrivilegeJobInterface` 的任务额外创建独立 Worker。
 
-这些进程通过 `EasySwoole\Process\ProcessRegistry` 挂载到 Server，由 Process 组件登记运行信息并自动上报心跳。挂载后可通过 `getProcessRegistry()` 获取该实例，查询各进程的 PID、代次和心跳。挂载前或没有注册任务时返回 `null`。
+运行期间通过调用者持有的注册器查询进程 PID、代次和心跳。
 
 ```php
-$processes = $crontab->getProcessRegistry()?->getProcessInfoList() ?? [];
+$processes = $registry->getProcessInfoList();
 ```
-
-直接继承 `Scheduler` 或 `Worker` 的项目，需要改用 `EasySwoole\Process\ProcessConfig` 或 `EasySwoole\Process\Socket\UnixProcessConfig` 构造进程。Unix Socket 路径在 `new UnixProcessConfig($socketFile)` 时传入，原生进程句柄通过 `getSwooleProcess()` 获取。重写 `onShutDown()` 时须声明 `void` 返回类型，并调用父类方法完成资源清理。
 
 特权接口继承自 `JobInterface`，无需实现额外方法。在前面的示例基础上，可以定义：
 
@@ -128,7 +130,7 @@ class DedicatedHeartbeatJob extends HeartbeatJob implements \EasySwoole\Crontab\
     }
 }
 
-// 在 attachToServer() 之前注册。
+// 在 attachRegistry() 之前注册。
 $crontab->register(new DedicatedHeartbeatJob());
 ```
 
@@ -145,7 +147,7 @@ socket 路径格式：
 
 ## 配置项
 
-将 `Config` 传入 `Crontab` 构造方法，也可以通过 `$crontab->getConfig()` 取得配置对象。配置应在挂载进程前完成。
+将 `Config` 传入 `Crontab` 构造方法，也可以通过 `$crontab->getConfig()` 取得配置对象。配置应在调用 `attachRegistry()` 前完成。
 
 | 配置方法 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -272,8 +274,6 @@ foreach ($crontab->schedulerTable() as $name => $status) {
 | `needRestJobTimer` | 内部定时器重建标记，由 Scheduler 消费，通常无需业务代码操作。 | `0` |
 | `lastError` | 最近任务执行异常的消息，不包含完整堆栈，字符串列容量为 1024 字节。 | 空字符串 |
 | `lastErrorTime` | 最近一次记录任务异常的 Unix 时间戳。 | `0` |
-
-`taskLastRunTime` 为原 `taskCurrentRunTime` 的更名，请使用新字段。
 
 后续执行成功不会清空 `lastError` 和 `lastErrorTime`，它们表示最近一次历史错误，不能用于判断最近一次执行是否成功。共享表在同一次主服务运行期间保留执行次数、错误信息、运行规则和暂停状态，Scheduler 重启会继续使用这些记录。主服务重新启动时，共享表重新创建，任务状态按代码注册值初始化。
 
