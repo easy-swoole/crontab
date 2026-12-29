@@ -86,24 +86,46 @@ final class CrontabTest extends TestCase
         $crontab->register($job);
     }
 
-    public function testJobNameAtMaximumLengthCanBeRegistered(): void
+    public static function maximumLengthJobNames(): iterable
     {
-        $crontab = new Crontab();
-
-        self::assertSame(
-            $crontab,
-            $crontab->register($this->createJob(str_repeat('a', 128), '* * * * *'))
-        );
+        yield 'ASCII normal' => [str_repeat('a', 63), false];
+        yield 'Chinese normal' => [str_repeat('心', 21), false];
+        yield 'ASCII privileged' => [str_repeat('a', 63), true];
     }
 
-    public function testJobNameExceedingMaximumLengthIsRejected(): void
+    #[DataProvider('maximumLengthJobNames')]
+    public function testJobNameAtMaximumLengthCanBeRegistered(string $name, bool $privileged): void
     {
+        $job = $this->createStub($privileged ? PrivilegeJobInterface::class : JobInterface::class);
+        $job->method('jobName')->willReturn($name);
+        $job->method('crontabRule')->willReturn('* * * * *');
+        $crontab = new Crontab();
+
+        self::assertSame($crontab, $crontab->register($job));
+    }
+
+    public static function overlongJobNames(): iterable
+    {
+        yield '64 ASCII bytes' => [str_repeat('a', 64), false];
+        yield '70 ASCII bytes' => [str_repeat('a', 70), false];
+        yield '128 ASCII bytes' => [str_repeat('a', 128), false];
+        yield '64 bytes including Chinese' => [str_repeat('心', 21) . 'a', false];
+        yield '66 Chinese bytes' => [str_repeat('心', 22), false];
+        yield '64 privileged ASCII bytes' => [str_repeat('a', 64), true];
+    }
+
+    #[DataProvider('overlongJobNames')]
+    public function testJobNameExceedingMaximumLengthIsRejected(string $name, bool $privileged): void
+    {
+        $job = $this->createStub($privileged ? PrivilegeJobInterface::class : JobInterface::class);
+        $job->method('jobName')->willReturn($name);
+        $job->method('crontabRule')->willReturn('* * * * *');
         $crontab = new Crontab();
 
         $this->expectException(Exception::class);
-        $this->expectExceptionMessage('crontab job name length cannot exceed 128');
+        $this->expectExceptionMessage('crontab job name length cannot exceed 63 bytes');
 
-        $crontab->register($this->createJob(str_repeat('a', 129), '* * * * *'));
+        $crontab->register($job);
     }
 
     public function testJobCanBeStoppedResumedAndReset(): void

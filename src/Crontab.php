@@ -17,7 +17,7 @@ use EasySwoole\Process\Socket\UnixProcessConfig;
 
 class Crontab
 {
-    private const TASK_NAME_MAX_LENGTH = 128;
+    private const TASK_NAME_MAX_LENGTH = 63;
 
     private Table $schedulerTable;
     private array $jobs = [];
@@ -52,7 +52,7 @@ class Crontab
     {
         $jobName = $job->jobName();
         if (strlen($jobName) > self::TASK_NAME_MAX_LENGTH) {
-            throw new Exception("crontab job name length cannot exceed " . self::TASK_NAME_MAX_LENGTH);
+            throw new Exception("crontab job name length cannot exceed " . self::TASK_NAME_MAX_LENGTH . " bytes");
         }
 
         if ($job instanceof PrivilegeJobInterface) {

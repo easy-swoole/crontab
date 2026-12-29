@@ -34,6 +34,9 @@ $config->setOnWorkerStart(static function (Worker $worker) use ($runtimeDir): vo
 $crontab = new Crontab($config);
 $crontab->register(new ProcessIdJob());
 $crontab->register(new PrivilegedProcessIdJob());
+foreach ([str_repeat('a', 63), str_repeat('心', 21)] as $jobName) {
+    $crontab->register(new ProcessIdJob($jobName));
+}
 
 $registry = new ProcessRegistry();
 $crontab->attachRegistry($registry);
@@ -63,6 +66,16 @@ $server->on('shutdown', static function () use ($runtimeDir): void {
 
 $server->on('request', static function (Request $request, HttpResponse $response) use ($crontab, $registry, $server): void {
     $path = $request->server['request_uri'];
+    if ($path === '/stop-all' || $path === '/resume-all') {
+        $result = $path === '/stop-all' ? $crontab->stopAll() : $crontab->resumeAll();
+        $response->header('Content-Type', 'application/json');
+        $response->end(json_encode([
+            'result' => $result,
+            'tasks' => iterator_to_array($crontab->schedulerTable()),
+        ], JSON_THROW_ON_ERROR));
+        return;
+    }
+
     if ($path === '/status') {
         $response->header('Content-Type', 'application/json');
         $response->end(json_encode([

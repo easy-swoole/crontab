@@ -39,7 +39,7 @@ final class ServerSignalTest extends TestCase
         }
     }
 
-    public function testServerAndCrontabProcessesExitOnSigterm(): void
+    public function testBoundaryJobsAreScheduledAndServerExitsOnSigterm(): void
     {
         $this->requireRuntimeCapabilities();
 
@@ -139,6 +139,44 @@ final class ServerSignalTest extends TestCase
             'Expected the Swoole server and all three Crontab custom processes: '
                 . json_encode($processIds, JSON_THROW_ON_ERROR)
         );
+
+        $boundaryNames = [str_repeat('a', 63), str_repeat('心', 21)];
+        $this->waitUntil(
+            function () use ($port, $boundaryNames): bool {
+                $tasks = $this->request($port, '/status')['tasks'];
+                foreach ($boundaryNames as $name) {
+                    if (!isset($tasks[$name]) || $tasks[$name]['taskRunTimes'] < 1) {
+                        return false;
+                    }
+                }
+                return true;
+            },
+            65.0,
+            'Jobs with 63-byte names were not automatically scheduled.'
+        );
+        $tasks = $this->request($port, '/status')['tasks'];
+        self::assertCount(4, $tasks);
+        foreach ($boundaryNames as $name) {
+            self::assertSame($name, $tasks[$name]['taskName']);
+            self::assertGreaterThan(0, $tasks[$name]['taskRunTimes']);
+        }
+
+        $stopped = $this->request($port, '/stop-all');
+        self::assertTrue($stopped['result']);
+        self::assertSame(array_keys($tasks), array_keys($stopped['tasks']));
+        foreach ($stopped['tasks'] as $name => $task) {
+            self::assertSame($name, $task['taskName']);
+            self::assertSame(1, $task['isStop']);
+            self::assertSame(0, $task['taskNextRunTime']);
+        }
+
+        $resumed = $this->request($port, '/resume-all');
+        self::assertTrue($resumed['result']);
+        self::assertSame(array_keys($tasks), array_keys($resumed['tasks']));
+        foreach ($resumed['tasks'] as $name => $task) {
+            self::assertSame($name, $task['taskName']);
+            self::assertSame(0, $task['isStop']);
+        }
 
         self::assertTrue(posix_kill($serverPid, SIGTERM));
         $exitCode = $this->waitForProcessExit(10.0);

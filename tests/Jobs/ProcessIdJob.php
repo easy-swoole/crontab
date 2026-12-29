@@ -8,9 +8,13 @@ use EasySwoole\Crontab\JobInterface;
 
 final class ProcessIdJob implements JobInterface
 {
+    public function __construct(private readonly string $name = 'ProcessIdJob')
+    {
+    }
+
     public function jobName(): string
     {
-        return 'ProcessIdJob';
+        return $this->name;
     }
 
     public function crontabRule(): string
