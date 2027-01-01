@@ -1,23 +1,19 @@
-# crontab
+# EasySwoole Crontab
 
-基于 Swoole 自定义进程的定时任务组件，支持 Cron 表达式、独立任务进程、立即执行、暂停恢复，以及运行状态和最近异常查询。
+基于 Swoole 自定义进程的五段式 Cron 调度组件。一个 Scheduler 负责整分钟判断，普通任务共享 Worker，特权任务各用一个独立 Worker。支持暂停、恢复、动态改规则、异步投递和同步执行。
 
-## 环境与安装
-
-2.x 需要 PHP 8.2 及以上的 8.x 版本和 Swoole 6.2.0 或以上版本，使用 `easyswoole/process:^1.0.3` 管理进程生命周期。
-
-```bash
-composer require 'easyswoole/crontab:^2.0'
-```
+本文对应 **3.0 接口**。需要 PHP 8.2 及以上的 8.x 版本、Swoole 6.2.0 或以上版本、`easyswoole/process:^1.0.3` 和 `easyswoole/cron-expression:^1.0.1`。在源码目录运行 `composer install` 安装依赖。2.x 用户请先阅读文末的迁移说明。
 
 ## 快速开始
 
-下面定义一个每分钟执行一次的任务，并挂载到 Swoole HTTP 服务。保存为 `server.php` 后执行 `php server.php`；访问 HTTP 服务可以查询任务状态。
+在服务启动前完成配置、任务注册和进程挂载。将以下示例保存为 `server.php`，运行 `php server.php`，访问 `http://127.0.0.1:9501/` 查询任务状态。
 
 ```php
 <?php
 
-require_once __DIR__ . '/vendor/autoload.php';
+declare(strict_types=1);
+
+require __DIR__ . '/vendor/autoload.php';
 
 use EasySwoole\Crontab\Config;
 use EasySwoole\Crontab\Crontab;
@@ -36,10 +32,11 @@ class HeartbeatJob implements JobInterface
         return '* * * * *';
     }
 
-    public function run(): mixed
+    public function run(): int
     {
-        echo date('Y-m-d H:i:s') . " 执行心跳任务\n";
-        return '完成';
+        $now = time();
+        echo date('Y-m-d H:i:s', $now) . " 执行心跳任务\n";
+        return $now;
     }
 
     public function onException(\Throwable $throwable): void
@@ -51,7 +48,6 @@ class HeartbeatJob implements JobInterface
 $config = new Config();
 $config->setServerName('Demo');
 $config->setTempDir(sys_get_temp_dir());
-
 $crontab = new Crontab($config);
 $crontab->register(new HeartbeatJob());
 
@@ -60,66 +56,25 @@ $crontab->attachRegistry($registry);
 
 $http = new Swoole\Http\Server('127.0.0.1', 9501);
 $registry->attachToServer($http);
-$http->on('request', function ($request, $response) use ($crontab): void {
-    $task = $crontab->schedulerTable()->get('Heartbeat');
+$http->on('request', static function ($request, $response) use ($crontab): void {
     $response->header('Content-Type', 'application/json; charset=utf-8');
-    $response->end(json_encode($task, JSON_UNESCAPED_UNICODE));
+    $response->end(json_encode($crontab->getJobInfoList(), JSON_THROW_ON_ERROR | JSON_UNESCAPED_UNICODE));
 });
 $http->start();
 ```
 
-在进程启动前完成配置、任务注册和 `attachRegistry($registry)` 调用。该方法将调度进程和 Worker 登记到调用者提供的注册器。每个 Crontab 实例成功登记后，重复调用会抛出异常。全部进程登记成功后才标记完成，没有注册任务时直接返回。调用者可以继续向同一个注册器添加其他组件的进程，再通过 `$registry->attachToServer($server)` 或 `ProcessSupervisor` 统一托管。
+## 注册和挂载
 
-## 定义与注册任务
+`register(JobInterface $job): static` 支持链式调用。每次注册读取一次 `jobName()` 和 `crontabRule()`，在父进程创建共享记录。注册成功后即可查询、暂停、恢复和改规则。名称重复、名称或规则无效、共享表写入失败都会抛出 `EasySwoole\Crontab\Exception\Exception`。
 
-普通任务实现 `JobInterface`：
+- 名称必须是非空、有效的 UTF-8，不含 NUL 字节，最长 **63 字节**。21 个常用汉字通常占 63 字节。
+- 特权任务名用于 Unix socket 文件名，不能包含 `/`，也不能为 `normal` 或它的 ASCII 大小写变体。普通任务名仍区分大小写。
+- `run(): string|int|null` 可返回 UTF-8 字符串、整数或 `null`。无返回数据时使用 `return null;`。`0`、空字符串和 `null` 都可以是成功结果，任务失败通过抛出异常表达。
+- `onException(\Throwable $throwable): void` 接收原始任务异常。
 
-| 方法 | 说明 |
-| --- | --- |
-| `jobName(): string` | 返回唯一且稳定的任务名称，用于注册、状态查询和任务控制。 |
-| `crontabRule(): string` | 返回 Cron 表达式。 |
-| `run(): mixed` | 执行业务逻辑；立即执行时可读取返回值，返回值应可序列化。 |
-| `onException(\Throwable $throwable): void` | 处理该任务执行时抛出的异常。 |
+同一 Worker 内会复用注册的 Job 对象。上一次执行还没结束时，下一轮调度、`dispatch()` 或 `rightNow()` 都可能在另一个协程中调用同一实例。特权任务也允许并发。请将单次执行的数据放在局部变量或协程上下文中，避免让 `run()` 和 `onException()` 通过可变成员属性传递本次任务的状态。需要互斥时请在业务层加锁。
 
-`register()` 返回当前 `Crontab` 实例，支持链式调用。重复注册同名任务、表达式无效或名称不符合限制时，会抛出 `EasySwoole\Crontab\Exception\Exception`。
-
-### 名称限制
-
-所有任务名称最长为 **63 字节**，按 `strlen()` 计算，多字节字符按实际字节数计算。名称直接用作 Swoole Table 的键，超长时 `register()` 会抛出异常。例如，UTF-8 编码的 21 个常用汉字占 63 字节，可以注册；22 个占 66 字节，会被拒绝。
-
-特权任务名称还用于生成 socket 文件路径，必须满足：
-
-- 名称不能为空。
-- 仅允许 ASCII 英文字母、数字、下划线 `_` 和连字符 `-`。
-- 不能为 `normal`，该名称保留给普通 Worker。
-
-例如 `Report_01-daily` 可以作为特权任务名，`App\Jobs\Report`、`report/daily` 和 `report.daily` 会被拒绝。普通任务不受上述字符白名单限制。
-
-### Cron 表达式
-
-使用五段格式，依次为分钟、小时、日期、月份、星期，不包含秒字段。
-
-| 表达式 | 执行时间 |
-| --- | --- |
-| `* * * * *` | 每分钟 |
-| `*/5 * * * *` | 每 5 分钟 |
-| `0 * * * *` | 每小时整点 |
-| `0 2 * * *` | 每天 02:00 |
-| `0 9 * * 1-5` | 周一至周五 09:00 |
-
-时间计算使用 PHP 默认时区。需要固定时区时，请在服务启动前设置，例如 `date_default_timezone_set('Asia/Shanghai')`。
-
-## 普通任务与特权任务
-
-组件创建一个 Scheduler 调度进程、一个普通任务共享的 Worker，并为每个实现 `PrivilegeJobInterface` 的任务额外创建独立 Worker。
-
-运行期间通过调用者持有的注册器查询进程 PID、代次和心跳。
-
-```php
-$processes = $registry->getProcessInfoList();
-```
-
-特权接口继承自 `JobInterface`，无需实现额外方法。在前面的示例基础上，可以定义：
+特权任务实现 `PrivilegeJobInterface`。该接口继承 `JobInterface`，无需额外方法。请在挂载前注册，例如下面的任务拥有专用 Worker。
 
 ```php
 class DedicatedHeartbeatJob extends HeartbeatJob implements \EasySwoole\Crontab\PrivilegeJobInterface
@@ -130,102 +85,63 @@ class DedicatedHeartbeatJob extends HeartbeatJob implements \EasySwoole\Crontab\
     }
 }
 
-// 在 attachRegistry() 之前注册。
 $crontab->register(new DedicatedHeartbeatJob());
 ```
 
-该任务会被路由到自己的 Worker。独立进程用于隔离执行环境，不表示获得操作系统额外权限，也不提供防止同一任务重复并发执行的锁。
+`attachRegistry(ProcessRegistry $registry): void` 向调用者的注册器添加一个 Scheduler，存在普通任务时添加一个普通 Worker，并为每个特权任务添加一个独立 Worker。每个 Worker 只接受分配给自己的任务。特权表示进程隔离，不提升系统权限，也不限制同一任务并发执行。
 
-socket 路径格式：
+没有任务时挂载直接返回，可在注册后再挂载。成功挂载后，追加任务或重复挂载会抛出异常。登记中途失败时，原注册器可能已有部分定义，请换用新注册器重试。同一个注册器可以继续添加其他组件和自定义进程，最后通过 `attachToServer()` 或 `ProcessSupervisor` 统一托管。
 
-```text
-普通 Worker：{tempDir}/{serverName}.CrontabWorker.normal.sock
-特权 Worker：{tempDir}/{serverName}.CrontabWorker.{任务名}.sock
-```
+## 配置和 Unix Socket
 
-`tempDir` 应为已存在、进程可写的目录。同一目录内运行多个服务实例时，请使用不同的 `serverName`。Unix socket 完整路径受运行系统长度限制，名称通过 63 字节校验并不保证完整路径可用，请使用较短的目录、服务名和特权任务名。
+`Config` 支持构造数组和以下 setter，读取时使用对应 getter。构造 `Crontab` 时传入配置，也可以在挂载前通过 `getConfig()` 修改。挂载时确定本次服务运行的任务分组、路由和回调。运行期间不支持动态修改配置。
 
-## 配置项
-
-将 `Config` 传入 `Crontab` 构造方法，也可以通过 `$crontab->getConfig()` 取得配置对象。配置应在调用 `attachRegistry()` 前完成。
-
-| 配置方法 | 默认值 | 说明 |
+| 配置 | 默认值 | 说明 |
 | --- | --- | --- |
-| `setServerName(string $serverName)` | `EasySwoole` | 进程名称和 socket 文件名前缀。 |
-| `setTempDir(string $tempDir)` | 当前工作目录 `getcwd()` | socket 文件存放目录。 |
-| `setOnWorkerStart(callable $callback)` | `null`，不调用 | Worker 启动初始化回调。 |
-| `setOnException(callable $callback)` | `null`，不调用 | 任务异常处理回调再次抛出异常时的处理回调。 |
+| `setServerName(string $serverName)` | `EasySwoole` | 进程名称和 socket 文件名前缀 |
+| `setTempDir(string $tempDir)` | `getcwd()` | 已存在且进程可写的目录 |
+| `setOnWorkerStart(callable $callback)` | `null` | 接收 `Worker` 实例 |
+| `setOnException(callable $callback)` | `null` | 接收任务异常回调再次抛出的异常、Worker 回复失败和 Scheduler 调度异常 |
 
-对应读取方法为 `getServerName()`、`getTempDir()`、`getOnWorkerStart()` 和 `getOnException()`。两个回调 setter 都要求有效的 `callable`，不能传入 `null` 清除已设置的回调。
+普通 Worker 使用 `{tempDir}/{serverName}.CrontabWorker.normal.sock`，特权 Worker 使用 `{tempDir}/{serverName}.CrontabWorker.{jobName}.sock`。挂载时检查完整路径长度及同一注册器内已登记的 Unix socket 地址。Linux 路径最多 107 字节，macOS 最多 103 字节。任务名称长度合规不保证路径合规。同一目录内的不同服务请使用不同的 `serverName`。
 
-### Worker 启动回调
-
-`onWorkerStart` 在 Worker 初始化任务列表、共享表和异常回调后、开始监听 socket 前执行，接收当前 `Worker` 实例。普通 Worker 和每个特权 Worker 都会调用，Scheduler 不调用。
+同一目录内，挂载时比较 socket 文件名会忽略 ASCII 大小写，实际地址保留原始大小写。例如 `Backup` 和 `backup` 不能同时作为特权任务挂载。检查不做 Unicode 归一化，也不探测其他注册器或服务占用的地址。
 
 ```php
-use EasySwoole\Crontab\Worker;
-
-$config->setOnWorkerStart(static function (Worker $worker): void {
-    $workerName = (string) $worker->getConfig()->getArg()['crontabWorkerName'];
-
-    if ($workerName === 'normal') {
-        // 初始化普通任务共享的进程资源。
-    } else {
-        // 特权 Worker 的标识为对应任务名，可按名称初始化资源。
-    }
+$config->setOnWorkerStart(static function (\EasySwoole\Crontab\Worker $worker): void {
+    $name = $worker->getConfig()->getArg()['crontabWorkerName'];
+    // normal 表示普通 Worker，其他值是专属任务名。可在此初始化进程内连接池。
 });
-```
 
-适合在此初始化进程内的连接池等资源。回调应及时返回，Worker 才会开始监听任务。回调抛出异常会中断本次 Worker 启动，不会写入某个任务的 `lastError`，也不经过配置中的任务异常回调。
-
-### 异常处理
-
-当任务 `run()` 抛出 `Throwable` 时：
-
-1. 将执行响应状态设置为 `Response::STATUS_JOB_EXEC_ERROR`。
-2. 将原始异常的 `getMessage()` 和当前 Unix 时间戳写入任务的 `lastError`、`lastErrorTime`。
-3. 调用任务自身的 `onException($throwable)`。
-4. 如果任务的 `onException()` 再次抛出异常，则调用配置中的 `onException`；没有配置时继续向外抛出。
-
-配置回调接收的是任务 `onException()` 抛出的异常。若希望统一处理原始任务异常，可以在任务类中重新抛出：
-
-```php
-// 任务类中的方法。
-public function onException(\Throwable $throwable): void
-{
-    throw $throwable;
-}
-```
-
-然后在服务启动前配置：
-
-```php
 $config->setOnException(static function (\Throwable $throwable): void {
     error_log((string) $throwable);
 });
 ```
 
-## 立即执行与任务控制
+普通和特权 Worker 在初始化任务列表、共享表及回调之后、监听 socket 之前调用 `onWorkerStart`。Scheduler 不调用。回调抛出异常会中断本次 Worker 启动。
 
-以下操作应在服务已启动、Worker 可接收请求后使用。
+## 整分钟调度
 
-### 立即执行
+使用五段式规则，依次为分钟、小时、日期、月份、星期。规则最长 **512 字节**，包含空格。时间使用 PHP 默认时区，请在启动前设置。
 
-```php
-use EasySwoole\Crontab\Protocol\Response;
+注册和修改规则、查询 `nextRunTime` 以及 Scheduler 判断当前分钟是否命中，统一使用 [EasySwoole CronExpression](https://github.com/easy-swoole/cron-expression)。注册和修改时还会试算下次执行时间。六段式秒级规则、单段别名和 `0 0 31 2 *` 等无可用日期的规则都会被拒绝。
 
-$result = $crontab->rightNow('Heartbeat');
-if ($result !== null && $result->getStatus() === Response::STATUS_OK) {
-    $value = $result->getResult();
-} elseif ($result !== null) {
-    $message = $result->getMsg()
-        ?? Response::getReasonPhrase($result->getStatus());
-}
-```
+| 表达式 | 执行时间 |
+| --- | --- |
+| `* * * * *` | 每分钟 |
+| `*/5 * * * *` | 每五分钟 |
+| `0 2 * * *` | 每天 02:00 |
+| `0 9 * * 1-5` | 每周一至周五 09:00 |
+| `0 9 * * MON-FRI/2` | 每周一、三、五 09:00 |
+| `*/15,5 * * * *` | 每小时第 0、5、15、30、45 分钟 |
 
-`rightNow()` 通过对应 Worker 执行任务并等待响应，任务未注册时抛出异常。它也会更新执行次数、最近开始时间及异常信息。接收响应的等待时间为 3 秒；响应超时不代表任务已取消。socket 连接等通信异常也可能直接向外抛出。
+Scheduler 每次按系统时间对齐下一个整分钟，用同一时刻逐个判断活动任务，并通过独立协程向对应 Worker 投递，等待接收确认。全局异常回调正常返回后，调度可以继续。新一轮无需等待上一轮业务完成。
 
-### 暂停、恢复和修改规则
+- 启动和重启从下一整分钟开始，错过的分钟不补跑。同一 Scheduler 对同一分钟最多扫描一次。
+- 每次扫描使用当前生效的规则。投递前再次核对暂停状态和规则。暂停、修改规则不会撤回已经发出的请求。
+- 自动调度仅等待 ACK，默认 1 秒。投递失败或未收到确认时，Scheduler 将 `SocketException` 交给全局异常回调，不自动重试。组件不承诺业务恰好执行一次。
+
+### 控制任务
 
 ```php
 $crontab->stop('Heartbeat');
@@ -235,59 +151,103 @@ $crontab->resumeAll();
 $crontab->resetJobRule('Heartbeat', '*/5 * * * *');
 ```
 
-| 方法 | 返回值与行为 |
-| --- | --- |
-| `stop($jobName)` | 已注册返回 `true`，未知任务返回 `false`；暂停后续自动调度。 |
-| `resume($jobName)` | 已注册返回 `true`，未知任务返回 `false`；恢复自动调度。 |
-| `stopAll()` / `resumeAll()` | 更新当前表中所有任务的暂停状态，返回 `true`。 |
-| `resetJobRule($jobName, $rule)` | 已注册且规则有效时返回 `true`；未知任务返回 `false`，规则无效抛出异常。 |
+`stop()` 和 `resume()` 只控制自动调度。单项控制及 `resetJobRule()` 在写入成功时返回 `true`，任务不存在或写入失败时返回 `false`。规则非法会抛出异常并保留原规则。批量操作遍历调用时已注册的任务，单项失败仍继续处理其余任务，最终返回 `false`，不回滚已经成功的操作。
 
-暂停不会终止已经运行的任务，也不会阻止 `rightNow()` 手动执行。Scheduler 每 7 秒进行一次调度检查，状态更新和定时器调整并非同步完成。`resetJobRule()` 修改的是共享表中的运行规则，同一次主服务运行期间，Scheduler 重启会保留运行规则和暂停状态。主服务重新启动时，任务使用其 `crontabRule()` 初始化并恢复自动调度。
+## 手动执行
 
-## 查询运行状态
+在协程中调用。手动执行允许选择已暂停的任务。未注册任务或未挂载时抛出组件异常。超时参数以秒计，必须为有限正数，连接、发送和读取共用一次调用的时间预算。
 
-通过 `schedulerTable()` 获取 `Swoole\Table`，按名称读取或遍历：
+| 方法 | 等待内容 | 成功条件 |
+| --- | --- | --- |
+| `rightNow(string $jobName, float $timeout = 3.0): Response` | 业务执行及结果 | `isSuccess()` |
+| `dispatch(string $jobName, float $timeout = 1.0): Response` | Worker 校验命令及任务归属后的 ACK | `isAccepted()` |
 
 ```php
-$task = $crontab->schedulerTable()->get('Heartbeat');
-if ($task !== false) {
-    echo '执行次数：' . $task['taskRunTimes'] . PHP_EOL;
-    echo '最近开始时间：' . $task['taskLastRunTime'] . PHP_EOL;
-    echo '最近异常：' . $task['lastError'] . PHP_EOL;
+use EasySwoole\Crontab\Protocol\Response;
+
+$response = $crontab->rightNow('Heartbeat');
+if ($response->isSuccess()) {
+    $result = $response->getResult();
+} elseif ($response->isUnknown()) {
+    error_log('请核实实际执行情况，避免重复执行');
+} else {
+    error_log($response->getMsg() ?? Response::getReasonPhrase($response->getStatus()));
 }
 
-foreach ($crontab->schedulerTable() as $name => $status) {
-    // 按任务名称处理状态。
+// 另一次独立的手动调用。异步模式不返回业务数据。
+$ack = $crontab->dispatch('Heartbeat');
+if ($ack->isAccepted()) {
+    echo "Worker 已接收任务\n";
 }
 ```
 
-状态由 Scheduler 启动时初始化。服务尚未启动或任务不存在时，`get()` 可能返回 `false`。
+ACK 只说明 Worker 已接单。异步和自动任务均忽略业务返回值。客户端超时不会取消任务，ACK 或同步响应丢失时任务仍可能执行。组件不会自动重发。
 
-| 字段 | 含义 | 初始化值 |
+### 响应和异常
+
+`EasySwoole\Crontab\Protocol\Response` 是不可变对象。`getStatus()` 返回整数，`getResult()` 返回 `string|int|null`，`getMsg()` 返回可选说明。`isUnknown()` 匹配 101 和 104。
+
+| 状态 | 常量 | 含义 |
 | --- | --- | --- |
-| `taskName` | 任务名称，最大 63 字节。 | 注册的任务名 |
-| `taskRule` | 当前调度规则，字符串列容量为 64 字节。 | 任务的 Cron 表达式 |
-| `taskRunTimes` | 执行尝试次数，在调用 `run()` 前递增，包含失败和手动执行。 | `0` |
-| `taskNextRunTime` | 下次计划触发的 Unix 时间戳。暂停时为 `0`，恢复后由 Scheduler 按当前规则重新计算。 | 根据规则计算，已暂停时为 `0` |
-| `taskLastRunTime` | 最近一次开始执行的 Unix 时间戳，不是完成时间或耗时。 | `0` |
-| `isStop` | 是否暂停自动调度，`1` 为暂停，`0` 为正常。 | `0` |
-| `needRestJobTimer` | 内部定时器重建标记，由 Scheduler 消费，通常无需业务代码操作。 | `0` |
-| `lastError` | 最近任务执行异常的消息，不包含完整堆栈，字符串列容量为 1024 字节。 | 空字符串 |
-| `lastErrorTime` | 最近一次记录任务异常的 Unix 时间戳。 | `0` |
+| 0 | `STATUS_OK` | 同步执行成功 |
+| 1 | `STATUS_ACCEPTED` | 异步任务已接收 |
+| 101 | `STATUS_PACKAGE_READ_TIMEOUT` | 等待响应超时，结果未知 |
+| 102 | `STATUS_ILLEGAL_PACKAGE` | Worker 拒绝非法请求 |
+| 103 | `STATUS_DISPATCH_FAILED` | 连接失败或请求未完整投递 |
+| 104 | `STATUS_RESULT_UNKNOWN` | 已完整写出，随后断连或响应无效 |
+| 201 | `STATUS_UNKNOWN_COMMAND` | 不支持该命令 |
+| 301 | `STATUS_JOB_NOT_EXIST` | 目标 Worker 不负责该任务 |
+| 302 | `STATUS_JOB_EXEC_ERROR` | 任务执行抛出异常 |
+| 303 | `STATUS_RESULT_ENCODE_ERROR` | 执行已完成，结果无法编码，例如字符串不是合法 UTF-8 |
+| 304 | `STATUS_RESULT_TOO_LARGE` | 执行已完成，结果超出包容量 |
 
-后续执行成功不会清空 `lastError` 和 `lastErrorTime`，它们表示最近一次历史错误，不能用于判断最近一次执行是否成功。共享表在同一次主服务运行期间保留执行次数、错误信息、运行规则和暂停状态，Scheduler 重启会继续使用这些记录。主服务重新启动时，共享表重新创建，任务状态按代码注册值初始化。
+通信使用四字节网络序长度头和 JSON 包体。请求与响应各自最多 **2 MiB**，按编码后的完整包计算，包含长度头。303、304 不触发业务异常回调，也不覆盖最近的业务异常。
+
+任务抛出异常时，Worker 先更新错误摘要和时间。同步调用会先尝试回复 `302`，再把原始异常交给 `JobInterface::onException()`。调用方收到回复时，异常回调可能还没有结束。任务回调再次抛出的异常交给 `Config::setOnException()` 配置的全局回调。
+
+Worker 回复失败和 Scheduler 自动投递未获确认时，会将 `EasySwoole\Crontab\Exception\SocketException` 直接交给全局回调。通信异常不写入 `lastError`，也不触发任务的异常回调。ACK 发送失败时，Worker 仍会先执行已接收的任务，再报告通信异常。业务和回复同时失败时，即使通信异常回调抛出异常，原始业务异常也会交给任务处理。手动调用仍通过 `Response` 判断投递结果。
+
+全局回调由发生异常的 Worker 或 Scheduler 执行。未配置该回调，或回调继续抛出异常时，异常交由 Process 处理，可能导致对应进程退出。请根据业务需要决定是否忽略、记录或上报通信异常。
+
+## 查询状态
+
+```php
+$job = $crontab->getJobInfo('Heartbeat');  // 未注册时返回 null
+$jobs = $crontab->getJobInfoList();       // 按 jobName 索引
+$processes = $crontab->getProcessInfoList(); // 按 processId 索引
+```
+
+查询返回数组快照，修改数组不影响运行状态。无记录时列表为 `[]`。
+
+| 任务字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `jobName` | string | 任务名称 |
+| `jobRule` | string | 当前规则 |
+| `isStop` | bool | 是否暂停自动调度 |
+| `runTimes` | int | 调用 `run()` 前递增，包含手动执行和失败的尝试 |
+| `lastRunTime` | ?int | 最近开始执行的 Unix 时间戳，未执行时为 `null` |
+| `nextRunTime` | ?int | 查询时按当前规则推算的下次计划时间，暂停时为 `null` |
+| `lastError` | ?string | 最近一次异常的 UTF-8 摘要，最多 1024 字节，非法字节用 U+FFFD 替换 |
+| `lastErrorTime` | ?int | 最近异常的 Unix 时间戳，无异常时为 `null` |
+
+批量查询共用一个时间基准。下次计划时间不表示进程已经启动或任务一定会执行。后续执行成功不会清空历史错误。Scheduler 或 Worker 换代保留共享记录，整个服务重新启动时按注册值初始化。
+
+进程列表仅查询当前实例的 Scheduler 和实际创建的 Worker。每项保留 `ProcessRegistry::getProcessInfo()` 的字段，包括 `processId`、`processName`、`pid`、`generation`、`shutdownAt` 和心跳信息。新进程登记后可读到新 PID。正常退出可检查 `shutdownAt`，强制终止可能保留旧记录，快照不能保证实时存活。
+
+## 从 2.x 迁移
+
+1. 将任务的 `run(): mixed` 或 `run(): void` 改为 `run(): string|int|null` 或兼容的更窄类型。无业务数据可声明 `run(): null` 并显式返回 `null`。
+2. 用 `getJobInfo()` 和 `getJobInfoList()` 替代 `schedulerTable()`。将 `taskName/taskRule/taskRunTimes/taskLastRunTime/taskNextRunTime` 改为 `jobName/jobRule/runTimes/lastRunTime/nextRunTime`，按布尔值和可空字段读取。移除 `needRestJobTimer` 相关逻辑。
+3. 用 `rightNow()` 或 `dispatch()` 替代 `sendToWorker()`。移除旧的 Command、Pack、UnixClient 调用和 Response setter。Config 与 Response 不再继承 SplBean。
+4. Bridge 和 CLI 应直接使用新的查询接口及 `isUnknown()`。重载目标从对应组件实例获取。内部通信协议不兼容旧版，升级时完整重启服务。
+5. 解析器从 `dragonmantank/cron-expression` 切换到 `easyswoole/cron-expression`，修复了带步长的星期范围漏判和混合列表跳过执行时间等问题。升级前请检查旧规则，负步长（`*/-5`）、倒序分钟范围（`10-3`）等会在注册或修改时被拒绝。只通过 `crontabRule()` 返回规则字符串的任务无需修改调用方式。
 
 ## 测试
-
-在项目源码目录安装开发依赖后运行单元测试：
 
 ```bash
 composer install
 ./vendor/bin/phpunit --testsuite Unit --do-not-cache-result
+./vendor/bin/phpunit --testsuite Integration --do-not-cache-result
 ```
 
-集成测试涉及真实服务和子进程，在具备相应 Swoole 运行环境时执行：
-
-```bash
-composer test:integration
-```
+集成测试使用真实子进程、临时 Unix socket 和回环 HTTP 服务，其中整分钟调度测试可能等待约一分钟。

@@ -117,7 +117,21 @@ final class ServerSignalTest extends TestCase
             (int) file_get_contents($this->runtimeDir . '/worker-PrivilegedProcessIdJob.pid')
         );
 
-        $processes = $this->request($port, '/status')['processes'];
+        $failure = $this->request($port, '/run-failing');
+        self::assertSame(Response::STATUS_JOB_EXEC_ERROR, $failure['status']);
+        $this->waitUntil(
+            fn (): bool => @file_get_contents($this->runtimeDir . '/exception.txt') === str_repeat('错', 342),
+            2.0,
+            'The job exception callback did not finish after the reply.'
+        );
+        self::assertSame(str_repeat('错', 342), file_get_contents($this->runtimeDir . '/exception.txt'));
+        $status = $this->request($port, '/status');
+        self::assertSame(str_repeat('错', 341), $status['tasks']['FailingJob']['lastError']);
+        self::assertGreaterThan(0, $status['tasks']['FailingJob']['lastErrorTime']);
+        self::assertTrue($status['tasks']['FailingJob']['isStop']);
+        self::assertSame(1, $status['tasks']['FailingJob']['runTimes']);
+
+        $processes = $status['processes'];
         self::assertCount(3, $processes);
         self::assertEqualsCanonicalizing([
             'Integration.CrontabScheduler',
@@ -145,7 +159,7 @@ final class ServerSignalTest extends TestCase
             function () use ($port, $boundaryNames): bool {
                 $tasks = $this->request($port, '/status')['tasks'];
                 foreach ($boundaryNames as $name) {
-                    if (!isset($tasks[$name]) || $tasks[$name]['taskRunTimes'] < 1) {
+                    if (!isset($tasks[$name]) || $tasks[$name]['runTimes'] < 1) {
                         return false;
                     }
                 }
@@ -155,27 +169,27 @@ final class ServerSignalTest extends TestCase
             'Jobs with 63-byte names were not automatically scheduled.'
         );
         $tasks = $this->request($port, '/status')['tasks'];
-        self::assertCount(4, $tasks);
+        self::assertCount(5, $tasks);
         foreach ($boundaryNames as $name) {
-            self::assertSame($name, $tasks[$name]['taskName']);
-            self::assertGreaterThan(0, $tasks[$name]['taskRunTimes']);
+            self::assertSame($name, $tasks[$name]['jobName']);
+            self::assertGreaterThan(0, $tasks[$name]['runTimes']);
         }
 
         $stopped = $this->request($port, '/stop-all');
         self::assertTrue($stopped['result']);
         self::assertSame(array_keys($tasks), array_keys($stopped['tasks']));
         foreach ($stopped['tasks'] as $name => $task) {
-            self::assertSame($name, $task['taskName']);
-            self::assertSame(1, $task['isStop']);
-            self::assertSame(0, $task['taskNextRunTime']);
+            self::assertSame($name, $task['jobName']);
+            self::assertTrue($task['isStop']);
+            self::assertNull($task['nextRunTime']);
         }
 
         $resumed = $this->request($port, '/resume-all');
         self::assertTrue($resumed['result']);
         self::assertSame(array_keys($tasks), array_keys($resumed['tasks']));
         foreach ($resumed['tasks'] as $name => $task) {
-            self::assertSame($name, $task['taskName']);
-            self::assertSame(0, $task['isStop']);
+            self::assertSame($name, $task['jobName']);
+            self::assertFalse($task['isStop']);
         }
 
         self::assertTrue(posix_kill($serverPid, SIGTERM));

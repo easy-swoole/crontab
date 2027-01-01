@@ -1,63 +1,58 @@
 <?php
 
+declare(strict_types=1);
 
 namespace EasySwoole\Crontab;
 
-
-use EasySwoole\Spl\SplBean;
-
-class Config extends SplBean
+class Config
 {
-    protected string $serverName = "EasySwoole";
-    protected string $tempDir = '';
-    /** @var callable|null */
-    protected mixed $onException = null;
-    /** @var callable|null */
-    protected mixed $onWorkerStart = null;
+    private string $serverName = 'EasySwoole';
+    private string $tempDir;
+    private mixed $onException = null;
+    private mixed $onWorkerStart = null;
 
-    /**
-     * @return string
-     */
+    public function __construct(?array $data = null)
+    {
+        $this->tempDir = getcwd();
+        if (isset($data['serverName'])) {
+            $this->setServerName($data['serverName']);
+        }
+        if (isset($data['tempDir']) && $data['tempDir'] !== '') {
+            $this->setTempDir($data['tempDir']);
+        }
+        if (isset($data['onException'])) {
+            $this->setOnException($data['onException']);
+        }
+        if (isset($data['onWorkerStart'])) {
+            $this->setOnWorkerStart($data['onWorkerStart']);
+        }
+    }
+
     public function getServerName(): string
     {
         return $this->serverName;
     }
 
-    /**
-     * @param string $serverName
-     */
     public function setServerName(string $serverName): void
     {
         $this->serverName = $serverName;
     }
 
-    /**
-     * @return string
-     */
     public function getTempDir(): string
     {
         return $this->tempDir;
     }
 
-    /**
-     * @param string $tempDir
-     */
     public function setTempDir(string $tempDir): void
     {
         $this->tempDir = $tempDir;
     }
 
-    /**
-     * @return callable|null
-     */
     public function getOnException(): ?callable
     {
         return $this->onException;
     }
 
-    /**
-     * @param callable $onException
-     */
     public function setOnException(callable $onException): void
     {
         $this->onException = $onException;
@@ -72,12 +67,4 @@ class Config extends SplBean
     {
         $this->onWorkerStart = $onWorkerStart;
     }
-
-    protected function initialize(): void
-    {
-        if (empty($this->tempDir)) {
-            $this->tempDir = getcwd();
-        }
-    }
-
 }

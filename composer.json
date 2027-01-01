@@ -13,8 +13,7 @@
         "php": "^8.2",
         "ext-swoole": ">=6.2.0",
         "easyswoole/process": "^1.0.3",
-        "easyswoole/spl": "^2.0",
-        "dragonmantank/cron-expression": "^3.5"
+        "easyswoole/cron-expression": "^1.0.1"
     },
     "autoload": {
         "psr-4": {

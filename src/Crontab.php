@@ -1,46 +1,35 @@
 <?php
 
+declare(strict_types=1);
 
 namespace EasySwoole\Crontab;
 
-
-use Cron\CronExpression;
 use EasySwoole\Crontab\Exception\Exception;
-use EasySwoole\Crontab\Protocol\Command;
-use EasySwoole\Crontab\Protocol\Pack;
+use EasySwoole\Crontab\Internal\Dispatcher;
+use EasySwoole\Crontab\Internal\JobTable;
 use EasySwoole\Crontab\Protocol\Response;
-use EasySwoole\Crontab\Protocol\UnixClient;
-use Swoole\Table;
 use EasySwoole\Process\ProcessConfig;
 use EasySwoole\Process\ProcessRegistry;
 use EasySwoole\Process\Socket\UnixProcessConfig;
 
 class Crontab
 {
-    private const TASK_NAME_MAX_LENGTH = 63;
+    private const JOB_NAME_BYTES = 63;
+    private const SOCKET_PATH_BYTES = PHP_OS_FAMILY === 'Linux' ? 107 : 103;
 
-    private Table $schedulerTable;
-    private array $jobs = [];
     private Config $config;
-    private bool $hasAttach = false;
+    private JobTable $table;
+    /** @var array<array-key, JobInterface> */
+    private array $jobs = [];
+    private ?Dispatcher $dispatcher = null;
+    private ?ProcessRegistry $registry = null;
+    /** @var list<string> */
+    private array $processIds = [];
 
     public function __construct(?Config $config = null)
     {
-        if ($config == null) {
-            $config = new Config();
-        }
-        $this->config = $config;
-        $this->schedulerTable = new Table(512);
-        $this->schedulerTable->column('taskRule', Table::TYPE_STRING, 64);
-        $this->schedulerTable->column('taskName', Table::TYPE_STRING, self::TASK_NAME_MAX_LENGTH);
-        $this->schedulerTable->column('taskRunTimes', Table::TYPE_INT, 8);
-        $this->schedulerTable->column('taskNextRunTime', Table::TYPE_INT, 10);
-        $this->schedulerTable->column('taskLastRunTime', Table::TYPE_INT, 10);
-        $this->schedulerTable->column('isStop', Table::TYPE_INT, 1);
-        $this->schedulerTable->column('needRestJobTimer', Table::TYPE_INT, 1);
-        $this->schedulerTable->column('lastError', Table::TYPE_STRING, 1024);
-        $this->schedulerTable->column('lastErrorTime', Table::TYPE_INT, 8);
-        $this->schedulerTable->create();
+        $this->config = $config ?? new Config();
+        $this->table = new JobTable();
     }
 
     public function getConfig(): Config
@@ -48,185 +37,191 @@ class Crontab
         return $this->config;
     }
 
-    public function register(JobInterface $job): Crontab
+    public function register(JobInterface $job): static
     {
-        $jobName = $job->jobName();
-        if (strlen($jobName) > self::TASK_NAME_MAX_LENGTH) {
-            throw new Exception("crontab job name length cannot exceed " . self::TASK_NAME_MAX_LENGTH . " bytes");
+        if ($this->registry !== null) {
+            throw new Exception('cannot register jobs after attaching crontab to a registry');
         }
-
-        if ($job instanceof PrivilegeJobInterface) {
-            if (!preg_match('/\A[a-zA-Z0-9_-]+\z/', $jobName)) {
-                throw new Exception('privileged job name must contain only letters, digits, underscores and hyphens');
-            }
-            if ($jobName === 'normal') {
-                throw new Exception('privileged job name normal is reserved');
-            }
+        $name = $job->jobName();
+        if (strlen($name) > self::JOB_NAME_BYTES) {
+            throw new Exception('crontab job name length cannot exceed ' . self::JOB_NAME_BYTES . ' bytes');
         }
-
-        if (!isset($this->jobs[$jobName])) {
-            if(!CronExpression::isValidExpression($job->crontabRule())){
-                throw new Exception("crontab rule for {$jobName} is invalid");
-            }
-            $this->jobs[$jobName] = $job;
-            return $this;
-        } else {
-            throw new Exception("{$jobName} hash been register");
+        if ($name === '' || str_contains($name, "\0") || preg_match('//u', $name) !== 1) {
+            throw new Exception('crontab job name must be non-empty, valid UTF-8 and contain no NUL bytes');
         }
+        if ($job instanceof PrivilegeJobInterface && (strcasecmp($name, 'normal') === 0 || str_contains($name, '/'))) {
+            throw new Exception('privileged job name cannot be normal or contain /');
+        }
+        if (isset($this->jobs[$name])) {
+            throw new Exception("crontab job {$name} is already registered");
+        }
+        $this->table->register($name, $job->crontabRule());
+        $this->jobs[$name] = $job;
+        return $this;
     }
 
     public function attachRegistry(ProcessRegistry $registry): void
     {
-        if ($this->hasAttach) {
+        if ($this->registry !== null) {
             throw new Exception('crontab instance has already been attached to a registry');
         }
-        if (empty($this->jobs)) {
+        if (!$this->jobs) {
             return;
         }
 
-        //创建调度进程
-        $c = new ProcessConfig();
-        $c->setProcessName("{$this->config->getServerName()}.CrontabScheduler");
-        $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
-        $sockFileMap = [];
-        $sockFileMap['normal'] = $this->indexToSockFile();
-        foreach ($this->jobs as $job) {
-            if($job instanceof PrivilegeJobInterface){
-                $sockFileMap[$job->jobName()] = $this->indexToSockFile($job->jobName());
+        $server = $this->config->getServerName();
+        $group = "{$server}.Crontab";
+        $groups = ['normal' => []];
+        foreach ($this->jobs as $name => $job) {
+            $worker = $job instanceof PrivilegeJobInterface ? $name : 'normal';
+            $groups[$worker][$name] = $job;
+        }
+
+        // 只在挂载时检查调用方已登记的 Unix 地址。运行中按本实例的 ID 查询进程。
+        $used = [];
+        foreach ($registry->getProcessList() as $process) {
+            $config = $process->getConfig();
+            if ($config instanceof UnixProcessConfig) {
+                $used[$this->socketKey($config->getSocketFile())] = true;
             }
         }
-        $c->setArg([
-            'jobs' => $this->jobs,
-            'schedulerTable' => $this->schedulerTable,
-            'sockFileMap' => $sockFileMap
-        ]);
-        $registry->addProcess(new Scheduler($c));
 
-        //创建常规任务worker
-        $c = new UnixProcessConfig($this->indexToSockFile());
-        $c->setProcessName("{$this->config->getServerName()}.CrontabWorker");
-        $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
-        $c->setArg([
-            'jobs' => $this->jobs,
-            'schedulerTable' => $this->schedulerTable,
-            'onException'=>$this->config->getOnException(),
-            'onWorkerStart'=>$this->config->getOnWorkerStart(),
-            'crontabWorkerName'=>"normal"
-        ]);
-        $registry->addProcess(new Worker($c));
-
-        //创建特权进程
-        foreach ($this->jobs as $name => $job){
-            if($job instanceof PrivilegeJobInterface){
-                $c = new UnixProcessConfig($this->indexToSockFile($name));
-                $c->setProcessName("{$this->config->getServerName()}.CrontabWorker.{$name}");
-                $c->setProcessGroup("{$this->config->getServerName()}.Crontab");
-                $c->setArg([
-                    'jobs' => $this->jobs,
-                    'schedulerTable' => $this->schedulerTable,
-                    'onException'=>$this->config->getOnException(),
-                    'onWorkerStart'=>$this->config->getOnWorkerStart(),
-                    'crontabWorkerName'=>$name
+        $routes = [];
+        $workers = [];
+        $dir = rtrim($this->config->getTempDir(), '/');
+        foreach ($groups as $worker => $jobs) {
+            if (!$jobs) {
+                continue;
+            }
+            $path = "{$dir}/{$server}.CrontabWorker.{$worker}.sock";
+            if (strlen($path) > self::SOCKET_PATH_BYTES || str_contains($path, "\0") || str_contains($server, '/')) {
+                throw new Exception("invalid crontab socket path (max " . self::SOCKET_PATH_BYTES . " bytes): {$path}");
+            }
+            $key = $this->socketKey($path);
+            if (isset($used[$key])) {
+                throw new Exception("crontab socket path already registered: {$path}");
+            }
+            $used[$key] = true;
+            foreach ($jobs as $name => $job) {
+                $routes[$name] = $path;
+            }
+            $suffix = $worker === 'normal' ? '' : ".{$worker}";
+            $config = (new UnixProcessConfig($path))
+                ->setProcessName("{$server}.CrontabWorker{$suffix}")
+                ->setProcessGroup($group)
+                ->setArg([
+                    'jobs' => $jobs,
+                    'jobTable' => $this->table,
+                    'onException' => $this->config->getOnException(),
+                    'onWorkerStart' => $this->config->getOnWorkerStart(),
+                    'crontabWorkerName' => (string) $worker,
                 ]);
-                $registry->addProcess(new Worker($c));
-            }
+            $workers[] = new Worker($config);
         }
-        $this->hasAttach = true;
+
+        $dispatcher = new Dispatcher($routes);
+        $scheduler = (new ProcessConfig())
+            ->setProcessName("{$server}.CrontabScheduler")
+            ->setProcessGroup($group)
+            ->setArg([
+                'jobTable' => $this->table,
+                'dispatcher' => $dispatcher,
+                'onException' => $this->config->getOnException(),
+            ]);
+
+        $ids = [];
+        foreach ([new Scheduler($scheduler), ...$workers] as $process) {
+            $registry->addProcess($process);
+            $ids[] = $process->getConfig()->getProcessId();
+        }
+        $this->processIds = $ids;
+        $this->dispatcher = $dispatcher;
+        $this->registry = $registry;
     }
 
-    public function rightNow(string $jobName): ?Response
+    private function socketKey(string $path): string
     {
-        if(!isset($this->jobs[$jobName])){
-            throw new Exception("crontab job {$jobName} not exist");
-        }
-        $request = new Command();
-        $request->setCommand(Command::COMMAND_EXEC_JOB);
-        $request->setArg($jobName);
-        if($this->jobs[$jobName] instanceof PrivilegeJobInterface){
-            $sockFile = $this->indexToSockFile($jobName);
-        }else{
-            $sockFile = $this->indexToSockFile();
-        }
-        return static::sendToWorker($request,$sockFile);
+        $dir = dirname($path);
+        return (realpath($dir) ?: $dir) . '/' . strtolower(basename($path));
+    }
 
+    public function getJobInfo(string $jobName): ?array
+    {
+        return isset($this->jobs[$jobName]) ? $this->table->get($jobName) : null;
+    }
+
+    public function getJobInfoList(): array
+    {
+        return $this->table->all();
+    }
+
+    /** @return array<string, array> 以 processId 索引的本实例最新登记记录。 */
+    public function getProcessInfoList(): array
+    {
+        if ($this->registry === null) {
+            return [];
+        }
+        $list = [];
+        foreach ($this->processIds as $id) {
+            $info = $this->registry->getProcessInfo($id);
+            if ($info !== null) {
+                $list[$id] = $info;
+            }
+        }
+        return $list;
+    }
+
+    public function rightNow(string $jobName, float $timeout = 3.0): Response
+    {
+        return $this->dispatcherFor($jobName)->rightNow($jobName, $timeout);
+    }
+
+    public function dispatch(string $jobName, float $timeout = 1.0): Response
+    {
+        return $this->dispatcherFor($jobName)->dispatch($jobName, $timeout);
+    }
+
+    private function dispatcherFor(string $name): Dispatcher
+    {
+        if (!isset($this->jobs[$name])) {
+            throw new Exception("crontab job {$name} not found");
+        }
+        return $this->dispatcher ?? throw new Exception('attachRegistry() is required before dispatching a job');
     }
 
     public function stop(string $jobName): bool
     {
-        if (isset($this->jobs[$jobName])) {
-            $this->schedulerTable->set($jobName, ['isStop' => 1, 'taskNextRunTime' => 0, 'needRestJobTimer' => 1]);
-            return true;
-        } else {
-            return false;
-        }
-    }
-
-    public function stopAll(): bool
-    {
-        foreach ($this->schedulerTable as $key => $item) {
-            $this->schedulerTable->set($key, ['isStop' => 1, 'taskNextRunTime' => 0, 'needRestJobTimer' => 1]);
-        }
-        return true;
+        return isset($this->jobs[$jobName]) && $this->table->setStopped($jobName, true);
     }
 
     public function resume(string $jobName): bool
     {
-        if (isset($this->jobs[$jobName])) {
-            $this->schedulerTable->set($jobName, ['isStop' => 0]);
-            return true;
-        } else {
-            return false;
-        }
+        return isset($this->jobs[$jobName]) && $this->table->setStopped($jobName, false);
+    }
+
+    public function stopAll(): bool
+    {
+        return $this->changeAll(true);
     }
 
     public function resumeAll(): bool
     {
-        foreach ($this->schedulerTable as $key => $item) {
-            $this->schedulerTable->set($key, ['isStop' => 0]);
-        }
-        return true;
+        return $this->changeAll(false);
     }
 
-    public function resetJobRule(string $jobName, string $taskRule): bool
+    private function changeAll(bool $stop): bool
     {
-        if (isset($this->jobs[$jobName])) {
-            if(!CronExpression::isValidExpression($taskRule)){
-                throw new Exception("crontab rule for {$jobName} is invalid");
+        $success = true;
+        foreach ($this->jobs as $name => $job) {
+            if (!$this->table->setStopped((string) $name, $stop)) {
+                $success = false;
             }
-            $this->schedulerTable->set($jobName, ['taskRule' => $taskRule,'needRestJobTimer'=>1]);
-            return true;
-        } else {
-            return false;
         }
+        return $success;
     }
 
-    public function schedulerTable(): Table
+    public function resetJobRule(string $jobName, string $jobRule): bool
     {
-        return $this->schedulerTable;
+        return isset($this->jobs[$jobName]) && $this->table->resetRule($jobName, $jobRule);
     }
-
-    private function indexToSockFile(string $index = 'normal'): string
-    {
-        return $this->config->getTempDir() . "/{$this->config->getServerName()}.CrontabWorker.{$index}.sock";
-    }
-
-    public static function sendToWorker(Command $command, string $sockFile): ?Response
-    {
-        $data = Pack::pack(serialize($command));
-        $client = new UnixClient($sockFile, 10 * 1024 * 1024);
-        $client->send($data);
-        $data = $client->recv(3);
-        if ($data) {
-            $data = Pack::unpack($data);
-            $data = unserialize($data);
-            if ($data instanceof Response) {
-                return $data;
-            } else {
-                return (new Response())->setStatus(Response::STATUS_ILLEGAL_PACKAGE)->setMsg('unserialize response as an Response instance fail');
-            }
-        } else {
-            return (new Response())->setStatus(Response::STATUS_PACKAGE_READ_TIMEOUT)->setMsg('recv timeout from worker');
-        }
-    }
-
 }

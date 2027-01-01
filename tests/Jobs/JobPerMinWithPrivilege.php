@@ -17,8 +17,9 @@ class JobPerMinWithPrivilege implements PrivilegeJobInterface
         return '*/1 * * * *';
     }
 
-    public function run(): void
+    public function run(): null
     {
+        return null;
     }
 
     public function onException(\Throwable $throwable): void

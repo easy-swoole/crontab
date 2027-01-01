@@ -1,142 +1,110 @@
 <?php
 
+declare(strict_types=1);
 
 namespace EasySwoole\Crontab;
 
-
-use Cron\CronExpression;
+use DateTimeImmutable;
+use EasySwoole\CronExpression\CronExpression;
+use EasySwoole\Crontab\Exception\SocketException;
+use EasySwoole\Crontab\Internal\Dispatcher;
+use EasySwoole\Crontab\Internal\JobTable;
+use EasySwoole\Crontab\Protocol\Response;
 use EasySwoole\Process\AbstractProcess;
-use EasySwoole\Crontab\Protocol\Command;
-use Swoole\Table;
+use Swoole\Coroutine;
 use Swoole\Timer;
+use Throwable;
 
 class Scheduler extends AbstractProcess
 {
-    private Table $schedulerTable;
-    private array $sockFileMap;
-
-    private array $timerIds = [];
+    private JobTable $table;
+    private Dispatcher $dispatcher;
+    private int $lastMinute;
+    private ?int $timerId = null;
 
     protected function run(mixed $arg): void
     {
-        $this->sockFileMap = $arg['sockFileMap'];
-        $this->schedulerTable = $arg['schedulerTable'];
-        $jobs = $arg['jobs'];
-        // The table belongs to the server and survives scheduler process restarts.
-        $removedJobs = [];
-        foreach ($this->schedulerTable as $jobName => $task) {
-            if (!isset($jobs[$jobName])) {
-                $removedJobs[] = $jobName;
-            }
-        }
-        foreach ($removedJobs as $jobName) {
-            $this->schedulerTable->del($jobName);
-        }
+        $this->table = $arg['jobTable'];
+        $this->dispatcher = $arg['dispatcher'];
+        // 启动和换代都从下一整分钟开始，不追补已经开始的分钟。
+        $now = new DateTimeImmutable();
+        $this->lastMinute = intdiv($now->getTimestamp(), 60);
+        $this->armTimer($now);
+    }
 
-        /** @var JobInterface $job */
-        foreach ($jobs as $jobName => $job) {
-            $task = $this->schedulerTable->get($jobName);
-            if ($task !== false && $task['taskName'] === (string) $jobName) {
-                continue;
-            }
-
-            $taskRule = ($task['taskRule'] ?? '') ?: $job->crontabRule();
-            $isStop = $task['isStop'] ?? 0;
-            $nextTime = $isStop === 1 ? 0 : (new CronExpression($taskRule))->getNextRunDate()->getTimestamp();
-            $this->schedulerTable->set($jobName, [
-                'taskName'=>$jobName,
-                'taskRule' => $taskRule,
-                'taskRunTimes' => 0,
-                'taskNextRunTime' => $nextTime,
-                'taskLastRunTime' => 0,
-                'lastError' => '',
-                'lastErrorTime' => 0,
-                'isStop' => $isStop
-            ]);
-        }
-        $this->cronProcess();
-        //60无法被7整除。
-        $timerId = Timer::tick(7 * 1000, function () {
-            $this->cronProcess();
+    private function armTimer(DateTimeImmutable $now): void
+    {
+        // 与本轮调度使用同一个时刻，避免两次读时钟恰好跨过分钟边界。
+        $delay = (60 - $now->getTimestamp() % 60) * 1000 - (int) $now->format('v');
+        $id = Timer::after($delay, function (): void {
+            $now = new DateTimeImmutable();
+            $this->armTimer($now);
+            $this->dispatchDueJobs($now);
         });
-        if ($timerId === false) {
-            throw new \RuntimeException('Failed to create the crontab scan timer.');
+        if ($id === false) {
+            throw new \RuntimeException('Failed to create the crontab minute timer.');
+        }
+        $this->timerId = $id;
+    }
+
+    private function dispatchDueJobs(DateTimeImmutable $now): void
+    {
+        $minute = intdiv($now->getTimestamp(), 60);
+        if ($minute <= $this->lastMinute) {
+            return;
+        }
+        $this->lastMinute = $minute;
+        foreach ($this->table->activeRules() as $name => $rule) {
+            $name = (string) $name;
+            try {
+                if (!(new CronExpression($rule))->isDue($now)) {
+                    continue;
+                }
+                if (Coroutine::create($this->dispatch(...), $name, $rule) === false) {
+                    throw new \RuntimeException("crontab: cannot create dispatch coroutine for {$name}");
+                }
+            } catch (Throwable $error) {
+                $this->report($error);
+            }
         }
     }
 
-    private function cronProcess(): void
+    private function dispatch(string $name, string $rule): void
     {
-        foreach ($this->schedulerTable as $jobName => $task) {
-            if (intval($task['isStop']) == 1) {
-                if ($task['taskNextRunTime'] !== 0) {
-                    $this->schedulerTable->set($jobName, ['taskNextRunTime' => 0]);
-                }
-                // 删除已添加的定时器
-                if(isset($this->timerIds[$jobName])){
-                    $timerId = $this->timerIds[$jobName];
-                    Timer::clear($timerId);
-                    unset($this->timerIds[$jobName]);
-                }
-                continue;
+        try {
+            if (!$this->table->isActive($name, $rule)) {
+                return;
             }
-            //如果重置过规则
-            if($task['needRestJobTimer'] == 1){
-                // 删除已添加的定时器
-                if(isset($this->timerIds[$jobName])){
-                    $timerId = $this->timerIds[$jobName];
-                    Timer::clear($timerId);
-                    unset($this->timerIds[$jobName]);
-                }
-                $this->schedulerTable->set($jobName, ['needRestJobTimer' => 0]);
+            $ack = $this->dispatcher->dispatch($name);
+            if (!$ack->isAccepted()) {
+                $message = $ack->getMsg() ?? Response::getReasonPhrase($ack->getStatus());
+                throw new SocketException("crontab: cannot dispatch {$name}: {$message}", $ack->getStatus());
             }
+        } catch (Throwable $error) {
+            $this->report($error);
+        }
+    }
 
-            $nextRunTime = (new CronExpression($task['taskRule']))->getNextRunDate()->getTimestamp();
-            if ($task['taskNextRunTime'] != $nextRunTime) {
-                $this->schedulerTable->set($jobName, ['taskNextRunTime' => $nextRunTime]);
-            }
-
-            //本轮已经创建过任务
-            if (isset($this->timerIds[$jobName])) {
-                continue;
-            }
-
-            $distanceTime = $nextRunTime - time();
-
-            //太久的任务先不设定定时器
-            if($distanceTime > 360){
-                continue;
-            }
-
-            $timerId = Timer::after($distanceTime * 1000, function () use ($jobName) {
-                $taskInfo = $this->schedulerTable->get($jobName);
-                unset($this->timerIds[$jobName]);
-                /** 任务拦截检测 */
-                if (intval($taskInfo['isStop']) == 1) {
-                    return;
-                }
-                if (intval($taskInfo['needRestJobTimer']) == 1) {
-                    return;
-                }
-
-                if(isset($this->sockFileMap[$jobName])){
-                    $sockFile = $this->sockFileMap[$jobName];
-                }else{
-                    $sockFile = $this->sockFileMap['normal'];
-                }
-                $request = new Command();
-                $request->setCommand(Command::COMMAND_EXEC_JOB);
-                $request->setArg($jobName);
-                Crontab::sendToWorker($request,$sockFile);
-            });
-            if ($timerId) {
-                $this->timerIds[$jobName] = $timerId;
-            }
+    private function report(Throwable $error): void
+    {
+        // Timer 和投递协程在 Process::run() 返回后执行，需要显式转交未处理的异常。
+        $callback = $this->getConfig()->getArg()['onException'];
+        if ($callback === null) {
+            $this->dispatchException($error);
+            return;
+        }
+        try {
+            $callback($error);
+        } catch (Throwable $callbackError) {
+            $this->dispatchException($callbackError);
         }
     }
 
     protected function onShutDown(): void
     {
+        if ($this->timerId !== null) {
+            Timer::clear($this->timerId);
+        }
         parent::onShutDown();
-        Timer::clearAll();
     }
 }

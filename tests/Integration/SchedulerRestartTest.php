@@ -4,83 +4,59 @@ declare(strict_types=1);
 
 namespace EasySwoole\Crontab\Tests\Integration;
 
-use Cron\CronExpression;
+use EasySwoole\Crontab\Config;
 use EasySwoole\Crontab\Crontab;
-use EasySwoole\Crontab\JobInterface;
-use EasySwoole\Crontab\Scheduler;
-use EasySwoole\Process\PipeType;
-use EasySwoole\Process\ProcessConfig;
+use EasySwoole\Crontab\Tests\Jobs\JobPerMin;
+use EasySwoole\Process\ProcessRegistry;
 use PHPUnit\Framework\TestCase;
 use Swoole\Process;
 
 final class SchedulerRestartTest extends TestCase
 {
-    public function testRestartPreservesUpdatedRuleAndStoppedState(): void
+    public function testSchedulerReplacementPreservesJobStateAndUpdatesOnlyItsOwnPid(): void
     {
-        if (!extension_loaded('swoole') || !defined('SIGTERM')) {
-            self::markTestSkipped('Swoole and SIGTERM are required.');
-        }
-
-        $crontab = new Crontab();
-        $jobName = 'ReviewHeartbeat';
-        $job = $this->createStub(JobInterface::class);
-        $job->method('jobName')->willReturn($jobName);
-        $job->method('crontabRule')->willReturn('0 0 1 1 *');
-        $crontab->register($job);
-        $table = $crontab->schedulerTable();
-        $args = [
-            'jobs' => [$jobName => $job],
-            'schedulerTable' => $table,
-            'sockFileMap' => [],
-        ];
-
-        $this->withScheduler($args, function () use ($crontab, $table, $job, $jobName): void {
-            self::assertSame($job->crontabRule(), $table->get($jobName, 'taskRule'));
-            self::assertSame(0, $table->get($jobName, 'isStop'));
-            self::assertTrue($crontab->resetJobRule($jobName, '5 0 1 1 *'));
-            self::assertTrue($crontab->stop($jobName));
-            self::assertSame(0, $table->get($jobName, 'taskNextRunTime'));
-        });
-
-        $this->withScheduler($args, function () use ($table, $jobName): void {
-            self::assertSame('5 0 1 1 *', $table->get($jobName, 'taskRule'));
-            self::assertSame(1, $table->get($jobName, 'isStop'));
-            self::assertSame(0, $table->get($jobName, 'taskNextRunTime'));
-        });
-
-        self::assertTrue($crontab->resume($jobName));
-        $this->withScheduler($args, function () use ($table, $jobName): void {
-            $expected = (new CronExpression('5 0 1 1 *'))->getNextRunDate()->getTimestamp();
-            self::assertSame(0, $table->get($jobName, 'isStop'));
-            self::assertSame($expected, $table->get($jobName, 'taskNextRunTime'));
-        });
-    }
-
-    private function withScheduler(array $args, callable $check): void
-    {
-        $config = (new ProcessConfig())
-            ->setProcessName('Test.CrontabScheduler')
-            ->setArg($args)
-            ->setPipeType(PipeType::DGRAM);
-        $scheduler = new class($config) extends Scheduler {
-            protected function run(mixed $arg): void
-            {
-                parent::run($arg);
-                $this->getSwooleProcess()->write('ready');
-            }
-        };
-
+        $c = (new Crontab(new Config(['tempDir' => '/tmp'])))->register(new JobPerMin());
+        $registry = new ProcessRegistry();
+        $c->attachRegistry($registry);
+        $scheduler = array_values($registry->getProcessList())[0];
+        $id = $scheduler->getConfig()->getProcessId();
         $process = $scheduler->getSwooleProcess();
-        $pid = $process->start();
-        self::assertIsInt($pid);
+        self::assertSame([], $c->getProcessInfoList());
 
-        try {
-            $process->setTimeout(3);
-            self::assertSame('ready', $process->read());
-            $check();
-        } finally {
-            Process::kill($pid, SIGTERM);
-            Process::wait();
+        $c->stopAll();
+        $c->resetJobRule('JobPerMin', '15 3 * * *');
+        $table = $scheduler->getConfig()->getArg()['jobTable'];
+        $table->recordStart('JobPerMin');
+        $table->recordError('JobPerMin', 'early failure');
+        $before = $c->getJobInfo('JobPerMin');
+        self::assertTrue($before['isStop']);
+        self::assertNull($before['nextRunTime']);
+        self::assertSame(1, $before['runTimes']);
+        self::assertSame('early failure', $before['lastError']);
+        foreach ([1, 2] as $generation) {
+            $pid = $process->start();
+            self::assertIsInt($pid);
+            try {
+                $deadline = microtime(true) + 3;
+                do {
+                    usleep(10000);
+                    $snapshot = $c->getProcessInfoList();
+                    $info = $snapshot[$id] ?? [];
+                } while ((($info['pid'] ?? null) !== $pid || ($info['lastHeartbeatAt'] ?? 0) <= ($info['registeredAt'] ?? 0))
+                    && microtime(true) < $deadline);
+                self::assertSame([$id], array_keys($snapshot));
+                self::assertSame($pid, $info['pid']);
+                self::assertSame($generation, $info['generation']);
+                self::assertNull($info['shutdownAt']);
+                self::assertSame($before, $c->getJobInfo('JobPerMin'));
+            } finally {
+                Process::kill($pid, SIGTERM);
+                Process::wait();
+            }
+            self::assertNotNull($c->getProcessInfoList()[$id]['shutdownAt']);
         }
+        self::assertTrue($c->resumeAll());
+        self::assertSame('15 3 * * *', $c->getJobInfo('JobPerMin')['jobRule']);
+        self::assertGreaterThan(time(), $c->getJobInfo('JobPerMin')['nextRunTime']);
     }
 }
