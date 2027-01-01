@@ -2,7 +2,7 @@
 
 基于 Swoole 自定义进程的五段式 Cron 调度组件。一个 Scheduler 负责整分钟判断，普通任务共享 Worker，特权任务各用一个独立 Worker。支持暂停、恢复、动态改规则、异步投递和同步执行。
 
-本文对应 **3.0 接口**。需要 PHP 8.2 及以上的 8.x 版本、Swoole 6.2.0 或以上版本、`easyswoole/process:^1.0.3` 和 `easyswoole/cron-expression:^1.0.1`。在源码目录运行 `composer install` 安装依赖。2.x 用户请先阅读文末的迁移说明。
+本文对应 **3.0 接口**。需要 PHP 8.2 及以上的 8.x 版本、Swoole 6.2.0 或以上版本、`easyswoole/process:^1.0.3` 和 `easyswoole/cron-expression:^1.0.1`。在源码目录运行 `composer install` 安装依赖。
 
 ## 快速开始
 
@@ -233,14 +233,6 @@ $processes = $crontab->getProcessInfoList(); // 按 processId 索引
 批量查询共用一个时间基准。下次计划时间不表示进程已经启动或任务一定会执行。后续执行成功不会清空历史错误。Scheduler 或 Worker 换代保留共享记录，整个服务重新启动时按注册值初始化。
 
 进程列表仅查询当前实例的 Scheduler 和实际创建的 Worker。每项保留 `ProcessRegistry::getProcessInfo()` 的字段，包括 `processId`、`processName`、`pid`、`generation`、`shutdownAt` 和心跳信息。新进程登记后可读到新 PID。正常退出可检查 `shutdownAt`，强制终止可能保留旧记录，快照不能保证实时存活。
-
-## 从 2.x 迁移
-
-1. 将任务的 `run(): mixed` 或 `run(): void` 改为 `run(): string|int|null` 或兼容的更窄类型。无业务数据可声明 `run(): null` 并显式返回 `null`。
-2. 用 `getJobInfo()` 和 `getJobInfoList()` 替代 `schedulerTable()`。将 `taskName/taskRule/taskRunTimes/taskLastRunTime/taskNextRunTime` 改为 `jobName/jobRule/runTimes/lastRunTime/nextRunTime`，按布尔值和可空字段读取。移除 `needRestJobTimer` 相关逻辑。
-3. 用 `rightNow()` 或 `dispatch()` 替代 `sendToWorker()`。移除旧的 Command、Pack、UnixClient 调用和 Response setter。Config 与 Response 不再继承 SplBean。
-4. Bridge 和 CLI 应直接使用新的查询接口及 `isUnknown()`。重载目标从对应组件实例获取。内部通信协议不兼容旧版，升级时完整重启服务。
-5. 解析器从 `dragonmantank/cron-expression` 切换到 `easyswoole/cron-expression`，修复了带步长的星期范围漏判和混合列表跳过执行时间等问题。升级前请检查旧规则，负步长（`*/-5`）、倒序分钟范围（`10-3`）等会在注册或修改时被拒绝。只通过 `crontabRule()` 返回规则字符串的任务无需修改调用方式。
 
 ## 测试
 
